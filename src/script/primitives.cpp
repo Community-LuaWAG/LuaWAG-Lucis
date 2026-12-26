@@ -4389,23 +4389,6 @@ int l_light_submit(lua_State* L) {
     return 0;
 }
 
-/// wag.light.add{...} —— 已退役（C-002）。
-///
-/// 【为什么不保留】
-///   C-002 明确：删除 `wag.light.add`，不保留别名；光池的入口是
-///   spawn + submit。保留旧入口会让“同一操作两条路”，而两条路迟早
-///   在行为上分歧（例如 add 不经过池，就无法被 submit 的 4096 累计
-///   与重复检查约束）。
-///
-/// 【本函数保留为“显式拒绝”】
-///   与其让旧脚本得到 `attempt to call a nil value`，不如给出明确说明：
-///   这样旧项目迁移时一眼能看到该改什么。
-int l_light_add(lua_State* L) {
-    return luaL_error(
-        L,
-        "wag.light.add 已退役：请改用 wag.light.spawn{...} 取得句柄，"
-        "再用 wag.light.submit{ handles } 提交");
-}
 /// wag.light.exposure(v)
 /// wag.light.band{ id, from, to }
 int l_light_band(lua_State* L) {

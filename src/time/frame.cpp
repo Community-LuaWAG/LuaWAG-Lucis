@@ -430,6 +430,10 @@ void frame_pipeline::run_one_frame(engine& eng) {
         }
 
         if (ls.over_lights || ls.over_fill || ls.over_commits) {
+            // C-005：L1@256 是性能提示（record）；fill >32× / commits >8 才是
+            // L2（warn）。三条线若混在一个 level 里，256 就会被误记成警告。
+            // 这里按"是否包含 L2 项"决定 level：只有 256 越线时记 record。
+            const bool warn_level = ls.over_fill || ls.over_commits;
             std::string got;
             std::string want;
             if (ls.over_lights) {
@@ -445,7 +449,7 @@ void frame_pipeline::run_one_frame(engine& eng) {
                 want += "commits<=8;";
             }
             wag::diagnostics::error_record er;
-            er.level = "warn";
+            er.level = warn_level ? "warn" : "record";
             er.cls = "light_budget";
             er.where = "light";
             er.got = got;

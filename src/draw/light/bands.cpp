@@ -224,13 +224,15 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
     // 先把本带之前收集的场景几何发射出去（commit 是"带边界"）。
     sort_and_emit_draws_();
     // C-005：L1@256 按本帧提交总数，不按带。
+    // 【级别是 L1】契约把 256 定为性能提示线（record），不是 L2 警告；
+    //   只有 fill >32× 与 commits >8 才是 L2（见 pass.cpp / 下方 commit 计数）。
     if (light_frame_.submitted_count() > 256 && !warned_light_count_) {
         warned_light_count_ = true;
         new_over_lights_ = true;
-        log::warn("light", log::format("光源数超过 256",
-                               "本帧提交 " +
-                                   std::to_string(light_frame_.submitted_count()) +
-                                   " 盏（建议拆带）"));
+        log::record("light", log::format("光源数超过 256",
+                                 "本帧提交 " +
+                                     std::to_string(light_frame_.submitted_count()) +
+                                     " 盏（建议拆带）"));
     }
     lights_.swap(selected);
     render_light_pass_(); // 内部会清空 lights_

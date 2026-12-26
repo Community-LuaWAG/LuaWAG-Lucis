@@ -339,8 +339,19 @@ void light_pool::clear() noexcept {
     // 重置每个槽位的元数据。数据内容不需要清零：
     // 下次 spawn 会整体覆盖 data_；而查询必须经过 alive 检查，
     // 未 spawn 的槽位永远读不到。
+    //
+    // 【gen 递增而不是重置为 1】
+    //   clear 后旧句柄必须仍然失效。若把 gen 重置为 1，而某个槽位
+    //   在 clear 前恰好也是 gen=1（新槽位或刚被 kill 后复用），
+    //   旧句柄就会与新句柄在数值上完全相同 —— 旧句柄“复活”。
+    //   这里改为 gen 递增（并跳过 0 / 越界回绕到 1），
+    //   使 clear 后的新句柄与 clear 前的任何句柄都不同。
     for (std::uint32_t i = 0; i < pool_capacity; ++i) {
-        meta_[i].gen = 1;
+        std::uint64_t next = meta_[i].gen + 1;
+        if (next == 0 || next > max_gen) {
+            next = 1;
+        }
+        meta_[i].gen = next;
         meta_[i].alive = false;
     }
 

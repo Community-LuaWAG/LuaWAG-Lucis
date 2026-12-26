@@ -605,8 +605,17 @@ void renderer::reset_for_reload() noexcept {
     batch_vertex_count_ = 0;
     batch_index_count_ = 0;
     state_ = draw_state_override{};
-    light_clear();
+    // C-002：脚本热重载自动清池；旧句柄全部失效。
+    // 【为什么在这里清池】reset_for_reload 是“旧的一代结束”的唯一落点：
+    //   旧 Lua 状态即将销毁，旧句柄不会再被任何脚本使用；池里的光若留着，
+    //   新脚本的句柄会从旧数据上继续累加，而旧句柄在数值上仍可能撞上。
+    light_pool_.clear();
+    // 提交集合、pending 与逐灯快照都属于旧的一代，一并清掉。
+    // 【为什么不只清池】提交集合与快照里存的是句柄/数据副本；池清空后
+    //   它们已经指向失效句柄，留着只会让下一帧的 commit 去解析一堆死句柄。
     light_frame_.clear();
+    lights_.clear();
+    frame_lights_.clear();
 }
 
 void renderer::begin_frame(const space::transform& transform,
@@ -625,6 +634,9 @@ void renderer::begin_frame(const space::transform& transform,
     frame_light_composite_ms_ = 0.0;
     frame_lights_.clear();
     light_frame_.begin_frame();
+    // C-004：pending（lights_）是帧内工作列表；上一帧未消费的条目
+    // 不属于本帧，必须清掉。否则“上帧提交、本帧没提交”的光会残留到本帧。
+    lights_.clear();
     new_over_lights_ = false;
     new_over_fill_ = false;
     new_over_commits_ = false;

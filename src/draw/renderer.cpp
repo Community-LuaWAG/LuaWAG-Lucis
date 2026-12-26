@@ -627,7 +627,6 @@ void renderer::begin_frame(const space::transform& transform,
  // 【每帧光照状态清零】带/计数/超限标记都是"本帧"的。
     bands_.clear();
     frame_commits_ = 0;
-    frame_lights_max_ = 0;
     frame_fill_px_ = 0;
     frame_light_cpu_ms_ = 0.0;
     frame_light_mask_ms_ = 0.0;

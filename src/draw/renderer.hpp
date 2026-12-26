@@ -662,21 +662,21 @@ public:
  // 这里只收已校验的值；池满/池名重复一类的"跨帧资源"错误在这里判。
  // ---------------------------------------------------------------------
 
- /// 提交一盏光（已退役；C-002 删除一次性入口）。
-    void light_add(const light::light& l);
-
- /// 提交一批光句柄（C-003）。成功 ⇒ 句柄加入本帧提交集合，并把当前数据
- /// 解析进 pending 列表（供 band/commit/帧末渲染）；失败 ⇒ 整批拒绝，
- /// 结果写入 err（调用方翻成 L3）。
+ /// 提交一批光句柄（C-003）。成功 ⇒ 句柄加入本帧提交集合；失败 ⇒
+ /// 整批拒绝，结果写入 err（调用方翻成 L3）。
+ /// 【不再解析副本】band/commit/渲染按句柄从池里取当前数据（见
+ /// resolve_submitted_lights_），所以 write 的改动与 kill 的失效在本帧
+ /// 立刻可见。
     bool light_submit(const std::uint64_t* handles, std::size_t count,
                       light::submit_error& err);
 
- /// 销毁一盏光（C-002）：池里失效，同时从本帧 pending/快照里移除。
+ /// 销毁一盏光（C-002）：池里失效。当前帧已提交的该句柄不再绘制
+ /// （resolve_submitted_lights_ 取不到它），但 4096 额度不退。
  /// 返回 false 表示句柄失效（调用方翻成 L3）。
     bool light_kill(std::uint64_t handle);
 
- /// 改写一盏光（C-002）：池里整体替换，同时刷新本帧 pending/快照里
- /// 同一句柄的副本（如果它已提交）。返回 false 表示句柄失效。
+ /// 改写一盏光（C-002）：池里整体替换。若它本帧已提交，下一次解析
+ /// 就会读到新数据。返回 false 表示句柄失效。
     bool light_write(std::uint64_t handle, const light::light& src);
 
  /// 本帧已提交句柄（C-003）；与 light_frame().handles() 同源。
@@ -696,9 +696,6 @@ public:
     [[nodiscard]] const light::light_frame& light_frame() const noexcept {
         return light_frame_;
     }
-
- /// 清空本帧光列表（帧末渲染后调用）。
-    void light_clear() noexcept;
 
  /// 声明带（D2/D6.3：显式 id、layer 升序、不重叠、每帧声明）。
     bool light_band_declare(const std::string& id, std::int64_t from,
@@ -733,7 +730,6 @@ public:
     bool light_occluders_write(std::uint64_t h, const light::occluder& o);
     bool light_occluders_kill(std::uint64_t h);
     [[nodiscard]] bool light_occluders_alive(std::uint64_t h) const;
-    [[nodiscard]] std::size_t light_count() const noexcept { return lights_.size(); }
     /// 本帧已提交的逐灯快照（C-005：1Hz 取本帧提交集合前 64 个）。
     [[nodiscard]] const std::vector<light::light>& frame_lights() const noexcept {
         return frame_lights_;
@@ -1473,7 +1469,6 @@ private:
 
  // 帧内光照计数（；begin_frame 清零，take 取走）
     std::uint32_t frame_commits_ = 0;
-    std::uint32_t frame_lights_max_ = 0;
     std::uint64_t frame_fill_px_ = 0;
     double frame_light_cpu_ms_ = 0.0;
     double frame_light_mask_ms_ = 0.0;

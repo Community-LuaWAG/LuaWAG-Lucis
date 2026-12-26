@@ -27,11 +27,6 @@
 #include <vector>
 
 namespace wag::draw {
-void renderer::light_add(const light::light& l) {
-    // 已退役（C-002）：一次性入口不再产生可提交的光。
-    // 保留符号只为旧自检/旧代码不链接失败；新路径必须走 spawn + submit。
-    (void)l;
-}
 
 // =============================================================================
 //  C-002 / C-003：光池与提交集合的渲染器侧适配
@@ -39,14 +34,13 @@ void renderer::light_add(const light::light& l) {
 //  【本段的边界】
 //    · 光池（light_pool_）与提交集合（light_frame_）的语义在 wag_light 里；
 //      这里只负责把“提交成功的句柄”解析成待渲染的 light 数据。
-//    · pending 列表 lights_ 仍是 band/commit/帧末渲染的输入；它保留旧的
-//      一次性语义（按 layer 过滤、commit 后移除）。
+//    · lights_ 是帧内 pending 列表（band/commit 的输入）；它由提交集合
+//      按句柄解析而来，不再由 submit 直接追加。
 //    · 池中的光跨帧存在；pending 每帧从提交集合重新解析。
 //
-//  【为什么 submit 时要解析一份副本到 lights_】
-//    band/commit 的现有实现按 layer 过滤并消费 lights_。让 pending 持有
-//    提交那一刻的数据副本，等价于“这一帧提交的是这盏光”；后续 write
-//    会同步刷新副本，保持“提交的是池里的那盏光”而不是快照。
+//  【为什么 submit 不解析副本】
+//    提交集合的身份是句柄；数据留在池里。commit / 渲染时按句柄取当前值，
+//    write 与 kill 的效果才会在本帧立刻可见（C-002/C-003）。submit 只记账。
 // =============================================================================
 
 bool renderer::light_submit(const std::uint64_t* handles, std::size_t count,
@@ -67,23 +61,16 @@ bool renderer::light_submit(const std::uint64_t* handles, std::size_t count,
 }
 
 bool renderer::light_kill(std::uint64_t handle) {
-    // 1) 池里销毁。句柄失效 ⇒ false（调用方翻成 L3）。
-    if (!light_pool_.kill(handle)) {
-        return false;
-    }
-
-    // 2) 本帧 pending 与逐灯快照里同一句柄的副本：
-    //    C-002：“kill 后当前帧已提交的该句柄按失效处理；4096 额度不退。”
-    //    pending 目前不存句柄，无法只移除对应条目；这一步只保证池语义。
-    //    渲染时按句柄取数据（后续适配）会让已 kill 的条目自然失效。
-    return true;
+    // 池里销毁。句柄失效 ⇒ false（调用方翻成 L3）。
+    // 【为什么不需要再剔 pending】pending 是“提交集合按句柄解析”的结果；
+    //   池里已 kill 的句柄在 resolve_submitted_lights_() 里取不到，自然
+    //   不参与绘制（C-002：已提交的该句柄按失效处理；额度不退）。
+    return light_pool_.kill(handle);
 }
 
 bool renderer::light_write(std::uint64_t handle, const light::light& src) {
     return light_pool_.write(handle, src);
 }
-
-void renderer::light_clear() noexcept { lights_.clear(); }
 
 // =============================================================================
 //  C-003/C-004：提交集合 → 当前存活的 light 列表
@@ -236,7 +223,6 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
     }
     // 先把本带之前收集的场景几何发射出去（commit 是"带边界"）。
     sort_and_emit_draws_();
-    const std::uint32_t n = static_cast<std::uint32_t>(selected.size());
     // C-005：L1@256 按本帧提交总数，不按带。
     if (light_frame_.submitted_count() > 256 && !warned_light_count_) {
         warned_light_count_ = true;
@@ -245,9 +231,6 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
                                "本帧提交 " +
                                    std::to_string(light_frame_.submitted_count()) +
                                    " 盏（建议拆带）"));
-    }
-    if (n > frame_lights_max_) {
-        frame_lights_max_ = n;
     }
     lights_.swap(selected);
     render_light_pass_(); // 内部会清空 lights_

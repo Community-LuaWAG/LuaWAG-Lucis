@@ -4285,6 +4285,102 @@ bool l_light_finite(const light::light& l) {
            std::isfinite(l.falloff);
 }
 
+// -----------------------------------------------------------------------------
+//  光池命令的 L3 报错（C-001 / C-002 / C-003 / C-004）
+// -----------------------------------------------------------------------------
+//
+// 【为什么需要这一层】
+//   光池的失败（池满、句柄失效、超 4096、重复、带超 64、layer 不在带）
+//   在契约里都是 L3：调用者给的数据 / 状态不合法，整次调用不生效，可被
+//   pcall 接住。它们不是"引擎内部不变量被破坏"，不能走 fail_internal；
+//   也不是"脚本写错了但可继续"，不能只记 L2。
+//
+// 【为什么统一走 fail_boundary 而不是 luaL_error】
+//   luaL_error 抛出去被 hook 的 pcall 接住后按"脚本自身的错"处理（L2），
+//   不会写 errors.jsonl 的 raise 行，也没有 error_value 的 where/got/want。
+//   fail_boundary 走 error 层的唯一决策点：有落点就抛、无落点才终止；
+//   被 pcall 接住时不落盘，未捕获时由捕获点写 raise 记录。
+//   这正是契约要求"L3"的语义。
+//
+// 【为什么 got 用栈上 char 缓冲】
+//   error_value 的字段是 string_view；fail_boundary 会立刻把它复制进
+//   pending（longjmp 之前）。这里只需要活到 fail_boundary 调用结束。
+//   用栈上缓冲避免在错误路径上分配 std::string。
+//
+// 【为什么这些 helper 都标 [[noreturn]]】
+//   fail_boundary 是 [[noreturn]]；helper 若返回，调用点会继续执行，
+//   而错误路径之后的状态是"调用未生效"——继续走只会把不完整的结果
+//   交给渲染层。标 noreturn 让编译器检查每个分支确实报错。
+#if defined(WAG_HAVE_LUAJIT)
+[[noreturn]] void light_raise(const char* where, std::string_view got,
+                              const char* want, const char* sentence) {
+    wag::error_value e;
+    e.cls = wag::error_class::boundary_validation;
+    e.where = where;
+    e.got = got;
+    e.want = want;
+    e.sentence = sentence;
+    wag::fail_boundary(e);
+}
+
+/// 池满（C-001 / C-002）：32767 是硬上限。
+[[noreturn]] void light_raise_pool_full() {
+    light_raise("light.spawn 的光池容量", "已满（32767 盏）",
+                "一个空闲槽位（先 kill 不再使用的光，或复用句柄）",
+                "光池已满");
+}
+
+/// 句柄失效（C-002）：命令类入口（write / kill / submit）遇到失效句柄。
+[[noreturn]] void light_raise_dead_handle(const char* where,
+                                          std::uint64_t handle) {
+    char got[64];
+    std::snprintf(got, sizeof(got), "handle=%llu",
+                  static_cast<unsigned long long>(handle));
+    light_raise(where, got, "一个仍存活的光句柄（未被 kill / 未被重载清池）",
+                "光句柄已失效");
+}
+
+/// 每帧提交超限（C-003）：本帧累计 + 本批 > 4096。
+[[noreturn]] void light_raise_submit_over_cap(std::size_t already,
+                                              std::size_t count) {
+    char got[96];
+    std::snprintf(got, sizeof(got), "本帧已提交 %zu，本次 %zu（合计 %zu）",
+                  already, count, already + count);
+    light_raise("light.submit 的本帧提交总数", got,
+                "≤ 4096（begin_frame 清零；commit 不减、kill 不退）",
+                "light.submit 超过本帧上限 4096");
+}
+
+/// 提交数组里的第 i 项重复（C-003）：批内或本帧之前已提交过。
+[[noreturn]] void light_raise_submit_duplicate(std::size_t index) {
+    char got[64];
+    std::snprintf(got, sizeof(got), "第 %zu 项", index + 1);
+    light_raise("light.submit 的数组元素", got,
+                "同一句柄本帧只出现一次（不做去重）",
+                "light.submit 重复提交了同一句柄");
+}
+
+/// 提交数组里的第 i 项无效（C-003）：不是句柄，或句柄已失效。
+[[noreturn]] void light_raise_submit_item(std::size_t index,
+                                          const char* reason) {
+    char got[64];
+    std::snprintf(got, sizeof(got), "第 %zu 项：%s", index + 1, reason);
+    light_raise("light.submit 的数组元素", got,
+                "一个仍存活的精确光句柄", "light.submit 的数组元素不是有效句柄");
+}
+
+/// 带声明失败（C-004）：空 id / from > to / 重名 / 区间重叠 / 超 64。
+[[noreturn]] void light_raise_band(const std::string& err) {
+    light_raise("light.band", err, "一条合法且不冲突的带声明", "light.band 失败");
+}
+
+/// commit 失败（C-004）：带未声明 / 重复 commit / layer 不在任何带。
+[[noreturn]] void light_raise_commit(const std::string& err) {
+    light_raise("light.commit", err, "一条已声明、本帧未 commit、且 layer 合法",
+                "light.commit 失败");
+}
+#endif
+
 /// wag.light.spawn{...} -> handle
 int l_light_spawn(lua_State* L) {
     luaL_checktype(L, 1, LUA_TTABLE);
@@ -4294,7 +4390,8 @@ int l_light_spawn(lua_State* L) {
     }
     const std::uint64_t h = engine_of(L).renderer().light_pool().spawn(l);
     if (h == light::invalid_handle) {
-        return luaL_error(L, "光池已满（容量 32767）");
+        // C-001/C-002：池满 32767 ⇒ L3（不是 L2，也不是静默丢光）。
+        light_raise_pool_full();
     }
     lua_pushnumber(L, static_cast<lua_Number>(h));
     return 1;
@@ -4307,14 +4404,15 @@ int l_light_write(lua_State* L) {
     const std::uint64_t h = static_cast<std::uint64_t>(raw);
     const light::light* old = engine_of(L).renderer().light_pool().try_get(h);
     if (old == nullptr) {
-        return luaL_error(L, "light.write 的句柄已失效");
+        // C-002：命令类入口遇到失效句柄 ⇒ L3。
+        light_raise_dead_handle("light.write 的 handle", h);
     }
     light::light l = l_light_read(L, 2, *old, false);
     if (!l_light_finite(l)) {
         return luaL_error(L, "light 字段必须是有限数（NaN/Inf 非法）");
     }
     if (!engine_of(L).renderer().light_write(h, l)) {
-        return luaL_error(L, "light.write 的句柄已失效");
+        light_raise_dead_handle("light.write 的 handle", h);
     }
     return 0;
 }
@@ -4322,8 +4420,10 @@ int l_light_write(lua_State* L) {
 /// wag.light.kill(handle)
 int l_light_kill(lua_State* L) {
     const lua_Integer raw = read_handle_arg(L, 1, "light.kill 的 handle");
-    if (!engine_of(L).renderer().light_kill(static_cast<std::uint64_t>(raw))) {
-        return luaL_error(L, "light.kill 的句柄已失效");
+    const std::uint64_t h = static_cast<std::uint64_t>(raw);
+    if (!engine_of(L).renderer().light_kill(h)) {
+        // C-002：失效句柄 ⇒ L3。
+        light_raise_dead_handle("light.kill 的 handle", h);
     }
     return 0;
 }
@@ -4359,13 +4459,15 @@ int l_light_submit(lua_State* L) {
         lua_rawgeti(L, 1, i);
         if (!lua_isnumber(L, -1)) {
             lua_pop(L, 1);
-            return luaL_error(L, "light.submit 的第 %d 项不是句柄", i);
+            light_raise_submit_item(static_cast<std::size_t>(i - 1),
+                                    "不是数字");
         }
         const double v = lua_tonumber(L, -1);
         lua_pop(L, 1);
         lua_Integer raw = 0;
         if (!exact_handle(v, raw)) {
-            return luaL_error(L, "light.submit 的第 %d 项不是精确句柄", i);
+            light_raise_submit_item(static_cast<std::size_t>(i - 1),
+                                    "不是精确的非负整数");
         }
         handles.push_back(static_cast<std::uint64_t>(raw));
     }
@@ -4375,15 +4477,16 @@ int l_light_submit(lua_State* L) {
             handles.data(), handles.size(), err)) {
         switch (err.result) {
         case light::submit_result::over_cap:
-            return luaL_error(L, "light.submit 超过本帧上限 4096");
+            light_raise_submit_over_cap(
+                engine_of(L).renderer().light_frame().submitted_count(),
+                handles.size());
         case light::submit_result::invalid_handle:
-            return luaL_error(L, "light.submit 的第 %d 项句柄已失效",
-                              static_cast<int>(err.index) + 1);
+            light_raise_submit_item(err.index, "句柄已失效");
         case light::submit_result::duplicate:
-            return luaL_error(L, "light.submit 的第 %d 项重复提交",
-                              static_cast<int>(err.index) + 1);
+            light_raise_submit_duplicate(err.index);
         default:
-            return luaL_error(L, "light.submit 失败");
+            light_raise("light.submit", "未知失败结果", "成功或已知失败原因",
+                        "light.submit 失败");
         }
     }
     return 0;
@@ -4405,7 +4508,8 @@ int l_light_band(lua_State* L) {
     std::string err;
     if (!engine_of(L).renderer().light_band_declare(
             id, static_cast<std::int64_t>(from), static_cast<std::int64_t>(to), err)) {
-        return luaL_error(L, "light.band 失败：%s", err.c_str());
+        // C-004：带声明失败（空 id / from>to / 重名 / 重叠 / 超 64）⇒ L3。
+        light_raise_band(err);
     }
     return 0;
 }
@@ -4415,7 +4519,8 @@ int l_light_commit(lua_State* L) {
     const char* id = luaL_checkstring(L, 1);
     std::string err;
     if (!engine_of(L).renderer().light_commit(id, err)) {
-        return luaL_error(L, "light.commit 失败：%s", err.c_str());
+        // C-004：带未声明 / 重复 commit / 提交光 layer 不在任何带 ⇒ L3。
+        light_raise_commit(err);
     }
     return 0;
 }

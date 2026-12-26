@@ -606,6 +606,7 @@ void renderer::reset_for_reload() noexcept {
     batch_index_count_ = 0;
     state_ = draw_state_override{};
     light_clear();
+    light_frame_.clear();
 }
 
 void renderer::begin_frame(const space::transform& transform,
@@ -623,6 +624,7 @@ void renderer::begin_frame(const space::transform& transform,
     frame_light_mask_ms_ = 0.0;
     frame_light_composite_ms_ = 0.0;
     frame_lights_.clear();
+    light_frame_.begin_frame();
     new_over_lights_ = false;
     new_over_fill_ = false;
     new_over_commits_ = false;

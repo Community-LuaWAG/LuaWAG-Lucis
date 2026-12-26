@@ -29,6 +29,7 @@ add_subdirectory(engine)
 add_subdirectory(platform)
 add_subdirectory(input)
 add_subdirectory(space)
+add_subdirectory(light)
 add_subdirectory(draw)
 add_subdirectory(text)
 add_subdirectory(script)
@@ -169,7 +170,7 @@ endif()
 #   的 target_link_libraries 保证不存在（组只影响链接顺序，不产生依赖语义）。
 set(WAG_LINK_GROUP
     wag_time wag_script wag_draw wag_text wag_space wag_platform wag_engine
-    wag_container wag_error wag_log wag_rng wag_audio wag_input wag_devtools
+    wag_container wag_light wag_error wag_log wag_rng wag_audio wag_input wag_devtools
     wag_diagnostics)
 if (TARGET wag_trace_probe)
     list(APPEND WAG_LINK_GROUP wag_trace_probe)

@@ -33,6 +33,8 @@
 
 #include "draw/gl_api.hpp"
 #include "light/light.hpp"
+#include "light/light_frame.hpp"
+#include "light/light_pool.hpp"
 #include "light/occluder_pool.hpp"
 #include "platform/window.hpp"
 #include "space/rect.hpp"
@@ -662,6 +664,18 @@ public:
 
  /// 提交一盏光（本帧有效；光是一次性的，见 D5）。
     void light_add(const light::light& l);
+
+ /// 光池（C-002）：单池、跨帧；句柄稳定。
+    [[nodiscard]] light::light_pool& light_pool() noexcept { return light_pool_; }
+    [[nodiscard]] const light::light_pool& light_pool() const noexcept {
+        return light_pool_;
+    }
+
+ /// 本帧提交集合（C-003）：begin_frame 清空，submit 追加。
+    [[nodiscard]] light::light_frame& light_frame() noexcept { return light_frame_; }
+    [[nodiscard]] const light::light_frame& light_frame() const noexcept {
+        return light_frame_;
+    }
 
  /// 清空本帧光列表（帧末渲染后调用）。
     void light_clear() noexcept;
@@ -1412,6 +1426,12 @@ private:
 
  /// 本帧的光（一次性；帧末渲染后清空）
     std::vector<light::light> lights_;
+
+ /// 光池（C-002）：跨帧存在；begin_frame 不清、重载清。
+    light::light_pool light_pool_;
+
+ /// 本帧提交集合（C-003）：begin_frame 清零；commit 不减。
+    light::light_frame light_frame_;
 
 /// 本帧提交过的逐灯快照；不与 lights_ 一起被 commit 消费。
     std::vector<light::light> frame_lights_;

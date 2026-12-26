@@ -52,7 +52,7 @@ target_include_directories(wag_draw PUBLIC ${CMAKE_SOURCE_DIR}/src)
 #   因为日志与报错只在 .cpp 里用，不出现在任何公开签名里。
 #   ⇒ 依赖能写成 PRIVATE 的，就不要写成 PUBLIC：那会让"谁真的需要谁"变模糊。
 target_link_libraries(wag_draw
-    PUBLIC  wag_space wag_platform
+    PUBLIC  wag_space wag_platform wag_light
     PRIVATE wag_error wag_log wag_build_config)
 
 # 【这一行是必须的，而且它的缺失曾经造成一次很难查的静默失效】

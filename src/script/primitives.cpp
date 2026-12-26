@@ -4126,6 +4126,12 @@ namespace {
                 "light.commit 失败");
 }
 
+/// 光 shader 加载失败（旧 D6.6：shader 缺失 / 读不到 / 编译失败 ⇒ L3）。
+[[noreturn]] void light_raise_shader(const std::string& err) {
+    light_raise("light.load_shader", err, "一个可读且能编译的光 shader 目录",
+                "光 shader 加载失败");
+}
+
 // ---- 字段级报错（spawn / write 共用）----
 
 /// 字段级报错的公共形状：where = "light 字段 <name>"。
@@ -4511,11 +4517,15 @@ int l_light_submit(lua_State* L) {
 /// wag.light.exposure(v)
 /// wag.light.band{ id, from, to }
 int l_light_band(lua_State* L) {
-    luaL_checktype(L, 1, LUA_TTABLE);
+    if (!lua_istable(L, 1)) {
+        light_raise_not_table(L, 1, "light.band 的参数");
+    }
     lua_getfield(L, 1, "id");
     if (!lua_isstring(L, -1)) {
+        const char* got = luaL_typename(L, -1);
         lua_pop(L, 1);
-        return luaL_error(L, "light.band 缺少 id（字符串）");
+        light_raise("light.band 的 id", got, "一个字符串",
+                    "light.band 缺少 id");
     }
     const std::string id = lua_tostring(L, -1);
     lua_pop(L, 1);
@@ -4532,7 +4542,11 @@ int l_light_band(lua_State* L) {
 
 /// wag.light.commit(id)
 int l_light_commit(lua_State* L) {
-    const char* id = luaL_checkstring(L, 1);
+    if (!lua_isstring(L, 1)) {
+        light_raise("light.commit 的 id", luaL_typename(L, 1), "一个字符串",
+                    "light.commit 的 id 不是字符串");
+    }
+    const char* id = lua_tostring(L, 1);
     std::string err;
     if (!engine_of(L).renderer().light_commit(id, err)) {
         // C-004：带未声明 / 重复 commit / 提交光 layer 不在任何带 ⇒ L3。
@@ -4542,9 +4556,14 @@ int l_light_commit(lua_State* L) {
 }
 
 int l_light_exposure(lua_State* L) {
+    if (!lua_isnumber(L, 1)) {
+        light_raise("light.exposure 的参数", luaL_typename(L, 1), "一个数",
+                    "light.exposure 的参数不是数字");
+    }
     const double v = luaL_checknumber(L, 1);
     if (!std::isfinite(v)) {
-        return luaL_error(L, "light.exposure 必须有限（NaN/Inf 非法）");
+        light_raise("light.exposure 的参数", "NaN/Inf", "有限实数",
+                    "light.exposure 必须有限");
     }
     engine_of(L).renderer().light_set_exposure(static_cast<float>(v));
     return 0;
@@ -4552,13 +4571,17 @@ int l_light_exposure(lua_State* L) {
 
 /// wag.light.set_space{ l, b, w, h } / get_space()
 int l_light_set_space(lua_State* L) {
-    luaL_checktype(L, 1, LUA_TTABLE);
+    if (!lua_istable(L, 1)) {
+        light_raise_not_table(L, 1, "light.set_space 的参数");
+    }
     const double l = l_light_num(L, 1, "l");
     const double b = l_light_num(L, 1, "b");
     const double w = l_light_num(L, 1, "w");
     const double h = l_light_num(L, 1, "h");
     if (!(w > 0.0) || !(h > 0.0)) {
-        return luaL_error(L, "light.set_space 的 w/h 必须 > 0");
+        light_raise("light.set_space 的 w/h", "w 或 h ≤ 0",
+                    "w > 0 且 h > 0（世界单位）",
+                    "light.set_space 的 w/h 必须 > 0");
     }
     engine_of(L).renderer().light_set_space(space::rect{l, b, w, h});
     return 0;
@@ -4576,10 +4599,15 @@ int l_light_get_space(lua_State* L) {
 
 /// wag.light.load_shader(dir)
 int l_light_load_shader(lua_State* L) {
-    const char* dir = luaL_checkstring(L, 1);
+    if (!lua_isstring(L, 1)) {
+        light_raise("light.load_shader 的 dir", luaL_typename(L, 1),
+                    "一个目录路径字符串", "light.load_shader 的 dir 不是字符串");
+    }
+    const char* dir = lua_tostring(L, 1);
     std::string err;
     if (!engine_of(L).renderer().light_load_shader(dir, err)) {
-        return luaL_error(L, "light.load_shader 失败：%s", err.c_str());
+        // 旧 D6.6：shader 缺失 / 读不到 / 编译失败 ⇒ L3。
+        light_raise_shader(err);
     }
     return 0;
 }

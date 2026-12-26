@@ -176,9 +176,11 @@ struct perf_sample {
     std::uint32_t draw_calls = 0; ///< **批次数**（`glDrawElements` 次数），不是对象数
     double frame_ms = 0.0;        ///< 这一帧的**工作耗时**（不含限速睡眠）
     // 光照
-    std::uint32_t light_lights = 0;   ///< 本帧最大光源数
+    std::uint32_t light_lights = 0;   ///< 本帧提交总数（C-005）
     std::uint32_t light_occluders = 0;///< 遮挡者存活
     std::uint32_t light_commits = 0;  ///< 本帧合成次数
+    std::uint32_t light_pool_alive = 0; ///< 光池存活（C-005：与提交分开报）
+    std::uint32_t light_pool_peak = 0;  ///< 光池峰值（C-005）
     double light_fill_ratio = 0.0;    ///< 光图填充 / 光图像素
     double light_exposure = 0.0;      ///< 当前曝光
     std::uint32_t light_bands = 0;    ///< 本帧声明带数

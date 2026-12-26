@@ -477,6 +477,10 @@ void write_perf_line(const perf_sample& s) noexcept {
         append_double(line, s.frame_ms, "%.3f");
         line += ",\"light_lights\":";
         line += std::to_string(s.light_lights);
+        line += ",\"light_pool_alive\":";
+        line += std::to_string(s.light_pool_alive);
+        line += ",\"light_pool_peak\":";
+        line += std::to_string(s.light_pool_peak);
         line += ",\"light_occluders\":";
         line += std::to_string(s.light_occluders);
         line += ",\"light_commits\":";

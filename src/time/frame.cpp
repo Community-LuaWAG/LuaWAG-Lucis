@@ -379,6 +379,8 @@ void frame_pipeline::run_one_frame(engine& eng) {
             static_cast<double>(steady_now_ns() - work_begin_ns) / 1'000'000.0;
         const auto ls = eng.renderer().take_light_stats();
         sample.light_lights = ls.lights;
+        sample.light_pool_alive = ls.pool_alive;
+        sample.light_pool_peak = ls.pool_peak;
         sample.light_occluders = ls.occluders;
         sample.light_commits = ls.commits;
         sample.light_fill_ratio = ls.fill_ratio;
@@ -512,6 +514,9 @@ void frame_pipeline::run_one_frame(engine& eng) {
             const auto& L = eng.renderer().last_light_stats();
             auto& ch = eng.control();
             ch.publish("light.lights", std::to_string(L.lights));
+            // C-005：本帧提交与池占用分开报。
+            ch.publish("light.pool_alive", std::to_string(L.pool_alive));
+            ch.publish("light.pool_peak", std::to_string(L.pool_peak));
             ch.publish("light.occluders", std::to_string(L.occluders));
             ch.publish("light.bands", std::to_string(L.bands));
             ch.publish("light.commits", std::to_string(L.commits));

@@ -662,7 +662,7 @@ public:
  // 这里只收已校验的值；池满/池名重复一类的"跨帧资源"错误在这里判。
  // ---------------------------------------------------------------------
 
- /// 提交一盏光（本帧有效；光是一次性的，见 D5）。
+ /// 提交一盏光（已退役；C-002 删除一次性入口）。
     void light_add(const light::light& l);
 
  /// 提交一批光句柄（C-003）。成功 ⇒ 句柄加入本帧提交集合，并把当前数据
@@ -734,10 +734,13 @@ public:
     bool light_occluders_kill(std::uint64_t h);
     [[nodiscard]] bool light_occluders_alive(std::uint64_t h) const;
     [[nodiscard]] std::size_t light_count() const noexcept { return lights_.size(); }
-    /// 本帧已提交的逐灯快照（由 light_add 累积，begin_frame 清空）。
+    /// 本帧已提交的逐灯快照（C-005：1Hz 取本帧提交集合前 64 个）。
     [[nodiscard]] const std::vector<light::light>& frame_lights() const noexcept {
         return frame_lights_;
     }
+
+ /// 刷新逐灯快照（C-005：1Hz 取本帧提交集合前 64 个）。
+    void refresh_frame_lights_();
     [[nodiscard]] std::size_t occluder_count() const noexcept;
 
  /// 光照统计快照（；帧末取一次，取后清零帧内计数）。
@@ -1749,6 +1752,10 @@ private:
 
  /// 光通道：遮蔽图 → 光图 → 加法合成（每帧，end_frame 调用）
     void render_light_pass_();
+
+ /// C-003/C-004：把本帧提交集合解析成当前存活的 light 列表。
+ /// 句柄失效（已 kill）的条目被跳过；未提交的池中光不参与。
+    [[nodiscard]] std::vector<light::light> resolve_submitted_lights_() const;
 
  /// 按带的范围，把本带对象（draw_items_ 里 layer 落入范围内的）画进掩码。
     void render_band_mask_(std::int64_t from, std::int64_t to);

@@ -784,7 +784,12 @@ void renderer::end_frame() {
 #if defined(WAG_HAVE_SDL3)
     sort_and_emit_draws_();
     flush_batch_();
-    render_light_pass_(); // 未 commit 的光：帧末按默认单带走一次
+ // C-004：有 band 时，只由 commit 绘制；end_frame 不再补画未 commit 的提交光。
+ // 无 band（本帧未声明任何带）时，按默认单带绘制提交集合。
+    if (bands_.empty()) {
+        lights_ = resolve_submitted_lights_();
+        render_light_pass_();
+    }
  // 【探针的调用点已移到阶段 12（快照之后）】见 frame.cpp 的 stage_present
 #endif
  // 【必须在 flush 之后】本帧已收集的绘制项此刻都已经绑过、画完了，删除才安全。

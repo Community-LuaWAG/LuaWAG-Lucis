@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 namespace wag::draw {
@@ -213,12 +214,18 @@ void renderer::render_light_pass_() {
     for (const light::light& l : lights_) {
         const double r = (l.radius > 0.0f) ? (static_cast<double>(l.radius) * 0.5)
                                             : (static_cast<double>(l.width) * 0.5);
-        fill += static_cast<std::uint64_t>(3.141592653589793 * r * r);
+        // C-005：极端有限半径做饱和，避免溢出成无意义的大数。
+        const double area = 3.141592653589793 * r * r;
+        if (!std::isfinite(area) || area < 0.0) {
+            continue;
+        }
+        if (area >= static_cast<double>(std::numeric_limits<std::uint64_t>::max() - fill)) {
+            fill = std::numeric_limits<std::uint64_t>::max();
+        } else {
+            fill += static_cast<std::uint64_t>(area);
+        }
     }
     frame_fill_px_ += fill;
-    if (lights_.size() > frame_lights_max_) {
-        frame_lights_max_ = static_cast<std::uint32_t>(lights_.size());
-    }
     {
         const double ratio = light_fill_ratio_();
         if (ratio > 32.0 && !warned_fill_) {
@@ -413,7 +420,11 @@ void renderer::debug_light_selftest_() {
     l.intensity = 2.0f;
     l.softness = 2.0f;
     l.falloff = 1.0f;
-    light_add(l);
+    const std::uint64_t lh = light_pool_.spawn(l);
+    light::submit_error serr;
+    if (!light_submit(&lh, 1, serr)) {
+        fail_internal("光自检：submit 失败");
+    }
     render_light_pass_();
 
     const int cx = static_cast<int>(frame_box_[0] + frame_box_[2] * 0.5f);

@@ -28,8 +28,9 @@
 
 namespace wag::draw {
 void renderer::light_add(const light::light& l) {
-    lights_.push_back(l);
-    frame_lights_.push_back(l);
+    // 已退役（C-002）：一次性入口不再产生可提交的光。
+    // 保留符号只为旧自检/旧代码不链接失败；新路径必须走 spawn + submit。
+    (void)l;
 }
 
 // =============================================================================
@@ -56,19 +57,12 @@ bool renderer::light_submit(const std::uint64_t* handles, std::size_t count,
         return false;
     }
 
-    // 2) 整批通过后，把每个句柄当前的数据解析进 pending。
-    //    校验阶段已确认全部有效；这里按句柄取数据只是把“提交集合”变成
-    //    band/commit 能消费的 light 列表。取不到视为内部不一致。
-    for (std::size_t i = 0; i < count; ++i) {
-        const light::light* src = light_pool_.try_get(handles[i]);
-        if (src == nullptr) {
-            err.result = light::submit_result::invalid_handle;
-            err.index = i;
-            return false;
-        }
-        lights_.push_back(*src);
-        frame_lights_.push_back(*src);
-    }
+    // 2) 提交集合已经记账；band/commit/渲染通过 resolve_submitted_lights_()
+    //    按句柄从池里取当前数据。这里不再固化副本 —— 这样 write 的改动
+    //    与 kill 的失效都会在本帧立刻反映出来（C-002/C-003）。
+    //
+    //    frame_lights_ 是 1Hz 诊断快照（C-005），由 refresh_frame_lights_()
+    //    统一刷新，不在这里追加。
     return true;
 }
 
@@ -90,6 +84,48 @@ bool renderer::light_write(std::uint64_t handle, const light::light& src) {
 }
 
 void renderer::light_clear() noexcept { lights_.clear(); }
+
+// =============================================================================
+//  C-003/C-004：提交集合 → 当前存活的 light 列表
+//
+//  【为什么不在 submit 时固化副本】
+//    提交集合的身份是句柄；池里的光可以被 write 改写、被 kill 销毁。
+//    band/commit/渲染都应当读“提交的那盏光现在是什么样”，而不是
+//    “提交那一刻它是什么样”。所以这里每次按句柄从池里取当前数据；
+//    已 kill 的句柄取不到，自然被跳过（C-002：已提交的该句柄按失效处理）。
+//
+//  【为什么跳过失效句柄而不是 L3】
+//    失效是 kill 的正常结果；提交集合仍占 4096 额度（C-003），
+//    但不再绘制。若在这里报错，kill 就会把本帧渲染变成错误。
+std::vector<light::light> renderer::resolve_submitted_lights_() const {
+    std::vector<light::light> out;
+    const auto& handles = light_frame_.handles();
+    out.reserve(handles.size());
+    for (const std::uint64_t h : handles) {
+        const light::light* l = light_pool_.try_get(h);
+        if (l != nullptr) {
+            out.push_back(*l);
+        }
+    }
+    return out;
+}
+
+// C-005：1Hz 逐灯快照取本帧提交集合的前 64 个（按提交顺序、当前数据）。
+// 【为什么是“当前数据”】write 可能在本帧提交之后改写了某盏光；
+//   快照描述的是帧末看到的光，不是提交那一刻的副本。
+void renderer::refresh_frame_lights_() {
+    frame_lights_.clear();
+    const auto& handles = light_frame_.handles();
+    constexpr std::size_t kMaxEntries = 64;
+    const std::size_t n = std::min(handles.size(), kMaxEntries);
+    frame_lights_.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const light::light* l = light_pool_.try_get(handles[i]);
+        if (l != nullptr) {
+            frame_lights_.push_back(*l);
+        }
+    }
+}
 
 bool renderer::light_band_declare(const std::string& id, std::int64_t from,
                                   std::int64_t to, std::string& err) {
@@ -113,6 +149,12 @@ bool renderer::light_band_declare(const std::string& id, std::int64_t from,
             return false;
         }
     }
+    // C-004：带数量上限 64；超过 ⇒ L3（调用方把 err 翻成 L3）。
+    if (bands_.size() >= 64) {
+        err = "band 数量超过上限 64（本帧已声明 " +
+              std::to_string(bands_.size()) + " 条）";
+        return false;
+    }
     band_def b;
     b.id = id;
     b.from = from;
@@ -132,6 +174,17 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
         err = "band「" + id + "」本帧已经 commit 过";
         return false;
     }
+    // C-004：提交光的 layer 不在任何 band ⇒ 在 commit 时检查并 L3。
+    // 【为什么在 commit 而不是 submit】
+    //   submit 时带可能还没声明；而且“不在带内”的判定依赖本帧带集合。
+    //   commit 是带边界，此时带集合已定，报错不会拖到帧末。
+    for (const light::light& l : lights_) {
+        if (!light_layer_in_band(l.layer)) {
+            err = "提交的光 layer=" + std::to_string(l.layer) +
+                  " 不在任何已声明的 band 内";
+            return false;
+        }
+    }
     const auto cpu_start = std::chrono::steady_clock::now();
     const auto finish_cpu = [this, &cpu_start] {
         frame_light_cpu_ms_ += std::chrono::duration<double, std::milli>(
@@ -140,7 +193,11 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
     std::vector<light::light> selected;
     std::vector<light::light> rest;
     selected.reserve(lights_.size());
-    for (const light::light& l : lights_) {
+    // 【提交集合是本帧唯一来源】lights_ 里保留的是“提交时解析的副本”；
+    // 为了让 kill / write 的效果在本帧就生效，这里按提交集合重新解析。
+    // 已 kill 的句柄被跳过（C-002）；未提交的池中光不参与（C-004）。
+    const std::vector<light::light> live = resolve_submitted_lights_();
+    for (const light::light& l : live) {
         if (l.layer >= it->second.from && l.layer <= it->second.to) {
             selected.push_back(l);
         } else {
@@ -175,11 +232,14 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
     // 先把本带之前收集的场景几何发射出去（commit 是"带边界"）。
     sort_and_emit_draws_();
     const std::uint32_t n = static_cast<std::uint32_t>(selected.size());
-    if (n > 256 && !warned_light_count_) {
+    // C-005：L1@256 按本帧提交总数，不按带。
+    if (light_frame_.submitted_count() > 256 && !warned_light_count_) {
         warned_light_count_ = true;
         new_over_lights_ = true;
         log::warn("light", log::format("光源数超过 256",
-                               "本带 " + std::to_string(n) + " 盏（建议拆带）"));
+                               "本帧提交 " +
+                                   std::to_string(light_frame_.submitted_count()) +
+                                   " 盏（建议拆带）"));
     }
     if (n > frame_lights_max_) {
         frame_lights_max_ = n;
@@ -374,12 +434,17 @@ void renderer::debug_band_selftest_() {
     red.intensity = 2.0f;
     red.layer = 0;
     red.softness = 2.0f;
-    light_add(red);
+    const std::uint64_t red_h = light_pool_.spawn(red);
     light::light green = red;
     green.x = 300.0f;
     green.color = 0xFF00FF00u;
     green.layer = 1;
-    light_add(green);
+    const std::uint64_t green_h = light_pool_.spawn(green);
+    const std::uint64_t handles[2] = {red_h, green_h};
+    light::submit_error serr;
+    if (!light_submit(handles, 2, serr)) {
+        fail_internal("带自检：submit 失败");
+    }
 
     if (!light_commit("bg", err) || !light_commit("top", err)) {
         fail_internal("带自检：commit 失败（" + err + "）");
@@ -446,7 +511,11 @@ void renderer::debug_selfonly_selftest_() {
     l.layer = 2;
     l.r = light::reach::self_only;
     l.softness = 2.0f;
-    light_add(l);
+    const std::uint64_t lh = light_pool_.spawn(l);
+    light::submit_error serr;
+    if (!light_submit(&lh, 1, serr)) {
+        fail_internal("self_only 自检：submit 失败");
+    }
     if (!light_commit("ui", err)) {
         fail_internal("self_only 自检：commit 失败（" + err + "）");
     }
@@ -491,18 +560,25 @@ void renderer::debug_budget_selftest_() {
     tiny.radius = 1.0f;
     tiny.intensity = 1.0f;
     tiny.layer = 0;
+    // C-003：先 spawn 进池，再一次性 submit；4096 额度按本帧累计。
+    std::vector<std::uint64_t> handles;
+    handles.reserve(309);
     for (int i = 0; i < 300; ++i) {
         tiny.x = static_cast<float>(i % 20) * 10.0f - 100.0f;
-        light_add(tiny);
+        handles.push_back(light_pool_.spawn(tiny));
     }
     light::light huge = tiny;
     huge.radius = 5000.0f;
-    light_add(huge);
+    handles.push_back(light_pool_.spawn(huge));
     for (int i = 1; i < 9; ++i) {
         light::light one = tiny;
         one.x = 0.0f;
         one.layer = i;
-        light_add(one);
+        handles.push_back(light_pool_.spawn(one));
+    }
+    light::submit_error serr;
+    if (!light_submit(handles.data(), handles.size(), serr)) {
+        fail_internal("预算自检：submit 失败");
     }
     for (int i = 0; i < 9; ++i) {
         if (!light_commit("b" + std::to_string(i), err)) {

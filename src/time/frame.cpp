@@ -390,10 +390,12 @@ void frame_pipeline::run_one_frame(engine& eng) {
 
         // 逐灯快照约 1 Hz；普通帧不写数组，避免 perf_log 膨胀。
         std::vector<wag::diagnostics::light_log_entry> light_entries;
-        const auto& frame_lights = eng.renderer().frame_lights();
         constexpr std::size_t kMaxLightEntries = 64;
         sample.has_lights_snapshot = (fs.frame_count % 60 == 0);
         if (sample.has_lights_snapshot) {
+            // C-005：快照取本帧提交集合的前 64 个（按提交顺序、当前数据）。
+            eng.renderer().refresh_frame_lights_();
+            const auto& frame_lights = eng.renderer().frame_lights();
             const std::size_t n = std::min(frame_lights.size(), kMaxLightEntries);
             light_entries.reserve(n);
             for (std::size_t i = 0; i < n; ++i) {

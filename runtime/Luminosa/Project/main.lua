@@ -10,6 +10,10 @@
 --    6. band / commit：提交集合按 layer 分带；commit 才画；未 commit 不画。
 --    7. 无 band：默认单带在帧末绘制（兼容路径）。
 --    8. 1Hz 快照 / stats：lights = 本帧提交总数；pool_alive / pool_peak。
+--    9. D9 验收：带数量 65 ⇒ L3；跨带累计 4096 ⇒ L3；32768 次 spawn ⇒ L3；
+--       有带未 commit 不画；提交光 layer 不在任何带 ⇒ commit 时 L3。
+--   10. 字段级 L3：类型不对 / 必填缺失 / 枚举未知 / 越界 / 非有限。
+--   11. 遮挡者池的 L3：重名建池 / 失效句柄 / 字段越界 / 池不存在。
 --
 --  【怎么运行】
 --    本文件放在 <安装根>/Luminosa/Project/main.lua（由构建后的框架目录
@@ -362,6 +366,116 @@ local function test_render_frame()
 end
 
 -- -----------------------------------------------------------------------------
+--  第四组：D9 验收（带 / 累计 / 池满 / layer）
+-- -----------------------------------------------------------------------------
+--
+-- 【为什么拆成两帧】
+--   4096 是“本帧累计”：同一帧里先提交 4096 再测“commit 后不能再提交”是
+--   同一帧的事；但“带数量 65”“有带未 commit”“layer 不在带”用的是另一批
+--   提交，混在同一帧会互相占用 4096 额度。所以拆成两帧，各自干净。
+--
+-- 【为什么“有带未 commit 不画”只验证 stats 而不验证像素】
+--   Lua 层没有像素读回原语；像素验证由引擎自检（WAG_BAND_SELFTEST 等）
+--   与人工截图负责。这里验证的是语义：有带未 commit 时 commit 次数为 0。
+--
+-- 【为什么带数量用 64+1 而不是 65+1】
+--   上限是 64：第 1..64 条应成功，第 65 条应被拒绝。测试先声明 64 条
+--   （layer 1000..1063），再试第 65 条（1064）—— 这正是边界。
+--   如果写成“声明 65 条、第 66 条被拒”，测到的就不是上限本身。
+--
+-- 【为什么用 layer 1000 起】
+--   M.handles 里的光用 layer 0；band 0..0 是渲染用的。D9 的带从 1000 起，
+--   与渲染带不重叠，避免“带的区间重叠”把测试提前打断。
+--
+-- 【为什么测试里要 commit 一次 d9_0】
+--   只提交不 commit 时 stats.commits 为 0；但“提交光 layer 不在带”要
+--   在 commit 时检查 —— 所以要先有一个能成功的 commit，再做坏的 commit。
+--   这样能区分“commit 本身坏了”与“layer 检查触发了”。
+--
+-- 【为什么跨带累计单独一帧】
+--   4096 个光提交后，本帧额度已满；同一帧再做其它提交都会得到 over_cap，
+--   把“带 65 条”之类的断言污染成“额度满了”。所以第二帧专门做累计。
+--
+-- 【为什么跨带测试里只声明一条带】
+--   “跨带累计”验证的是“commit 不减少本帧累计”，不是“多带各自限额”：
+--   一条带就足以观察 commit 前后额度是否变化。多条带会把问题复杂化。
+--
+-- 【为什么跨带测试要 commit 一次】
+--   如果只提交不 commit，就测不到“commit 不减”这条；必须提交 4096、
+--   commit、再提交 1 —— 才能证明 commit 没有把额度还回来。
+--
+-- 【为什么“再提交 1 个”用新 spawn 的句柄】
+--   用已提交过的句柄会先撞上“重复提交”而不是“超限”；用新句柄才能
+--   单独验证 4096 额度。两者都是 L3，但原因不同，测试要的是后者。
+--
+-- 【为什么测试结束要 kill 所有句柄】
+--   这些带与光只用于 D9；留着会让后续每帧的 stats.pool_alive 变大，
+--   也会让渲染带与 D9 带在同一帧里冲突。kill 掉，回到干净状态。
+--
+-- 【为什么 D9 在 MainRenderFunc 的第 1、2 帧跑】
+--   band/commit 只有渲染相位才能调用；第 1 帧做带相关，第 2 帧做累计，
+--   之后帧走正常 test_render_frame。帧号由 M.frame 记录，不需要额外状态。
+--
+
+-- 第一帧：带数量、未 commit、layer 不在带。
+local function test_d9_bands()
+    -- 1. 带数量 65 ⇒ L3：先声明 64 条（layer 1000..1063），第 65 条被拒。
+    local ok = true
+    for i = 0, 63 do
+        if not pcall(wag.light.band,
+                     { id = "d9_" .. i, from = 1000 + i, to = 1000 + i }) then
+            ok = false
+        end
+    end
+    check(ok == true, "声明 64 条带成功")
+    check(pcall(wag.light.band, { id = "d9_64", from = 1064, to = 1064 })
+          == false, "第 65 条带被拒绝（L3）")
+
+    -- 2. 有带未 commit：提交后不 commit，stats.commits 应为 0。
+    local h = spawn_point(0.0, 0.0, 10.0, 1000)
+    check(pcall(wag.light.submit, { h }) == true, "有带时提交成功")
+    local s = wag.light.stats()
+    check(s.commits == 0, "有带但未 commit 时 commits = 0")
+
+    -- 3. 正常 commit：h 的 layer 1000 落在 d9_0 内，应成功。
+    check(pcall(wag.light.commit, "d9_0") == true, "layer 在带内的 commit 成功")
+
+    -- 4. 提交光 layer 不在任何带 ⇒ commit 时 L3。
+    --    当前带是 1000..1063；spawn 一盏 layer 999 的光。
+    local bad = spawn_point(0.0, 0.0, 10.0, 999)
+    check(pcall(wag.light.submit, { bad }) == true,
+          "layer 不在带的提交本身成功（检查在 commit）")
+    check(pcall(wag.light.commit, "d9_1") == false,
+          "提交光 layer 不在任何带 ⇒ commit 时 L3")
+
+    wag.light.kill(h)
+    wag.light.kill(bad)
+end
+
+-- 第二帧：跨带累计 4096（commit 不减本帧累计）。
+local function test_d9_cross_band()
+    -- 一条带足够：4096 个光都落在 d9_0 的 layer 1000 内。
+    check(pcall(wag.light.band, { id = "d9_0", from = 1000, to = 1000 }) == true,
+          "跨带测试：声明 d9_0 成功")
+
+    local hs = {}
+    for i = 1, 4096 do
+        hs[i] = spawn_point(0.0, 0.0, 1.0, 1000)
+    end
+    check(pcall(wag.light.submit, hs) == true, "跨带测试：提交 4096 个成功")
+    check(pcall(wag.light.commit, "d9_0") == true, "跨带测试：commit 成功")
+
+    local extra = spawn_point(0.0, 0.0, 1.0, 1000)
+    check(pcall(wag.light.submit, { extra }) == false,
+          "commit 后再提交 1 个仍被拒绝（累计 4096，L3）")
+
+    for i = 1, #hs do
+        wag.light.kill(hs[i])
+    end
+    wag.light.kill(extra)
+end
+
+-- -----------------------------------------------------------------------------
 --  GameInit
 -- -----------------------------------------------------------------------------
 function GameInit()
@@ -391,10 +505,20 @@ function MainRenderFunc()
             shader.layer.background, 0.0)
     end
 
+    -- D9 验收：第 1 帧测带 / 未 commit / layer 不在带；
+    -- 第 2 帧测跨带累计 4096。两帧各自干净，之后走正常渲染。
+    M.frame = M.frame + 1
+    if M.frame == 1 then
+        test_d9_bands()
+        return
+    elseif M.frame == 2 then
+        test_d9_cross_band()
+        return
+    end
+
     test_render_frame()
 
     -- 120 帧后汇总退出。
-    M.frame = M.frame + 1
     if M.frame == 120 then
         local summary = string.format(
             "light_pool_project: %d checks, %d failures",

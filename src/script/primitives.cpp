@@ -4061,103 +4061,351 @@ double l_light_opt_num(lua_State* L, int idx, const char* name, double def) {
     return v;
 }
 
-/// wag.light.add{...}
-int l_light_add(lua_State* L) {
-    luaL_checktype(L, 1, LUA_TTABLE);
-    light::light l;
+/// 把 Lua 表读成一盏光（C-002 的 spawn / write 共用）。
+///
+/// 【为什么把解析抽成独立函数】
+///   spawn 是全量、write 是部分更新，但两者读取字段的规则（类型、必填、
+///   有限值、kind/reach 枚举）完全相同。共用一份解析，避免两条路在
+///   某个字段上悄悄分歧。
+///
+/// 【spawn 与 write 的区别在“缺省”】
+///   · spawn：缺省 = 字段的默认值；必填项缺省 ⇒ L3。
+///   · write：缺省 = 保持旧值；调用方先拷贝旧 light，再让本函数只覆盖
+///     表里出现的字段。因此本函数不区分“缺省”，由调用方决定是否
+///     在调用前填入旧值。
+light::light l_light_read(lua_State* L, int idx, light::light base,
+                          bool full) {
+    luaL_checktype(L, idx, LUA_TTABLE);
 
-    lua_getfield(L, 1, "kind");
-    if (!lua_isstring(L, -1)) {
+    // kind：spawn 必填；write 缺省保持 base.k。
+    lua_getfield(L, idx, "kind");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_isstring(L, -1)) {
+            lua_pop(L, 1);
+            luaL_error(L, "light 的 kind 必须是字符串");
+        }
+        const std::string kind = lua_tostring(L, -1);
+        if (kind == "point") {
+            base.k = light::kind::point;
+        } else if (kind == "cone") {
+            base.k = light::kind::cone;
+        } else if (kind == "beam") {
+            base.k = light::kind::beam;
+        } else if (kind == "quad") {
+            base.k = light::kind::quad;
+        } else {
+            lua_pop(L, 1);
+            luaL_error(L, "light 的 kind 未知：%s", kind.c_str());
+        return base;
+        }
+    } else if (full) {
         lua_pop(L, 1);
-        return luaL_error(L, "light.add 缺少 kind（point/cone/beam/quad）");
+        luaL_error(L, "light 缺少 kind（point/cone/beam/quad）");
+        return base;
     }
-    const std::string kind = lua_tostring(L, -1);
     lua_pop(L, 1);
-    if (kind == "point") {
-        l.k = light::kind::point;
-    } else if (kind == "cone") {
-        l.k = light::kind::cone;
-    } else if (kind == "beam") {
-        l.k = light::kind::beam;
-    } else if (kind == "quad") {
-        l.k = light::kind::quad;
-    } else {
-        return luaL_error(L, "light.add 的 kind 未知：%s", kind.c_str());
-    }
 
-    l.x = static_cast<float>(l_light_num(L, 1, "x"));
-    l.y = static_cast<float>(l_light_num(L, 1, "y"));
-
-    lua_getfield(L, 1, "radius");
-    const bool has_radius = lua_isnumber(L, -1) != 0;
-    lua_pop(L, 1);
-    lua_getfield(L, 1, "width");
-    const bool has_width = lua_isnumber(L, -1) != 0;
-    lua_pop(L, 1);
-    if (!has_radius && !has_width) {
-        return luaL_error(L, "light.add 需要 radius 或 width");
+    // x / y：spawn 必填；write 缺省保持。
+    lua_getfield(L, idx, "x");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_isnumber(L, -1)) {
+            lua_pop(L, 1);
+            luaL_error(L, "light 字段 x 必须是数字");
+        }
+        base.x = static_cast<float>(lua_tonumber(L, -1));
+    } else if (full) {
+        lua_pop(L, 1);
+        luaL_error(L, "light 缺少 x");
+        return base;
     }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "y");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_isnumber(L, -1)) {
+            lua_pop(L, 1);
+            luaL_error(L, "light 字段 y 必须是数字");
+        }
+        base.y = static_cast<float>(lua_tonumber(L, -1));
+    } else if (full) {
+        lua_pop(L, 1);
+        luaL_error(L, "light 缺少 y");
+        return base;
+    }
+    lua_pop(L, 1);
+
+    // radius / width：至少给一个（spawn 时检查；write 时缺省保持）。
+    lua_getfield(L, idx, "radius");
+    const bool has_radius = !lua_isnil(L, -1);
     if (has_radius) {
-        l.radius = static_cast<float>(l_light_num(L, 1, "radius"));
+        if (!lua_isnumber(L, -1)) {
+            lua_pop(L, 1);
+            luaL_error(L, "light 字段 radius 必须是数字");
+        }
+        base.radius = static_cast<float>(lua_tonumber(L, -1));
     }
+    lua_pop(L, 1);
+    lua_getfield(L, idx, "width");
+    const bool has_width = !lua_isnil(L, -1);
     if (has_width) {
-        l.width = static_cast<float>(l_light_num(L, 1, "width"));
+        if (!lua_isnumber(L, -1)) {
+            lua_pop(L, 1);
+            luaL_error(L, "light 字段 width 必须是数字");
+        }
+        base.width = static_cast<float>(lua_tonumber(L, -1));
+    }
+    lua_pop(L, 1);
+    if (full && !has_radius && !has_width) {
+        luaL_error(L, "light 需要 radius 或 width");
+        return base;
     }
 
-    lua_getfield(L, 1, "color");
-    if (!lua_isnumber(L, -1)) {
+    // color：spawn 必填；write 缺省保持。
+    lua_getfield(L, idx, "color");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_isnumber(L, -1)) {
+            lua_pop(L, 1);
+            luaL_error(L, "light 的 color 必须是数字（0xAARRGGBB）");
+        }
+        base.color = static_cast<std::uint32_t>(lua_tonumber(L, -1));
+    } else if (full) {
         lua_pop(L, 1);
-        return luaL_error(L, "light.add 缺少 color（0xAARRGGBB）");
+        luaL_error(L, "light 缺少 color（0xAARRGGBB）");
+        return base;
     }
-    l.color = static_cast<std::uint32_t>(lua_tonumber(L, -1));
     lua_pop(L, 1);
 
-    l.intensity = static_cast<float>(l_light_num(L, 1, "intensity"));
-
-    lua_getfield(L, 1, "layer");
-    if (!lua_isnumber(L, -1)) {
+    // intensity：spawn 必填；write 缺省保持。
+    lua_getfield(L, idx, "intensity");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_isnumber(L, -1)) {
+            lua_pop(L, 1);
+            luaL_error(L, "light 字段 intensity 必须是数字");
+        }
+        base.intensity = static_cast<float>(lua_tonumber(L, -1));
+    } else if (full) {
         lua_pop(L, 1);
-        return luaL_error(L, "light.add 缺少 layer");
+        luaL_error(L, "light 缺少 intensity");
+        return base;
     }
-    l.layer = static_cast<std::int64_t>(lua_tonumber(L, -1));
     lua_pop(L, 1);
 
-    lua_getfield(L, 1, "reach");
-    if (!lua_isstring(L, -1)) {
+    // layer：spawn 必填；write 缺省保持。
+    lua_getfield(L, idx, "layer");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_isnumber(L, -1)) {
+            lua_pop(L, 1);
+            luaL_error(L, "light 字段 layer 必须是数字");
+        }
+        base.layer = static_cast<std::int64_t>(lua_tonumber(L, -1));
+    } else if (full) {
         lua_pop(L, 1);
-        return luaL_error(L, "light.add 缺少 reach（below/self_only）");
+        luaL_error(L, "light 缺少 layer");
+        return base;
     }
-    const std::string reach = lua_tostring(L, -1);
     lua_pop(L, 1);
-    if (reach == "below") {
-        l.r = light::reach::below;
-    } else if (reach == "self_only") {
-        l.r = light::reach::self_only;
-    } else {
-        return luaL_error(L, "light.add 的 reach 未知：%s", reach.c_str());
-    }
 
-    const double depth = l_light_num(L, 1, "depth");
-    if (depth < 0.0 || depth > 255.0) {
-        return luaL_error(L, "light.add 的 depth 必须在 0..255");
+    // reach：spawn 必填；write 缺省保持。
+    lua_getfield(L, idx, "reach");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_isstring(L, -1)) {
+            lua_pop(L, 1);
+            luaL_error(L, "light 的 reach 必须是字符串（below/self_only）");
+        }
+        const std::string reach = lua_tostring(L, -1);
+        if (reach == "below") {
+            base.r = light::reach::below;
+        } else if (reach == "self_only") {
+            base.r = light::reach::self_only;
+        } else {
+            lua_pop(L, 1);
+            luaL_error(L, "light 的 reach 未知：%s", reach.c_str());
+        return base;
+        }
+    } else if (full) {
+        lua_pop(L, 1);
+        luaL_error(L, "light 缺少 reach（below/self_only）");
+        return base;
     }
-    l.depth = static_cast<std::uint8_t>(depth);
+    lua_pop(L, 1);
 
-    l.angle = static_cast<float>(l_light_opt_num(L, 1, "angle", 0.0));
-    l.spread = static_cast<float>(l_light_opt_num(L, 1, "spread", 0.0));
-    l.softness = static_cast<float>(l_light_opt_num(L, 1, "softness", 2.0));
-    l.falloff = static_cast<float>(l_light_opt_num(L, 1, "falloff", 1.0));
+    // depth：spawn 必填；write 缺省保持。
+    lua_getfield(L, idx, "depth");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_isnumber(L, -1)) {
+            lua_pop(L, 1);
+            luaL_error(L, "light 字段 depth 必须是数字");
+        }
+        const double depth = lua_tonumber(L, -1);
+        if (depth < 0.0 || depth > 255.0) {
+            lua_pop(L, 1);
+            luaL_error(L, "light 的 depth 必须在 0..255");
+        return base;
+        }
+        base.depth = static_cast<std::uint8_t>(depth);
+    } else if (full) {
+        lua_pop(L, 1);
+        luaL_error(L, "light 缺少 depth");
+        return base;
+    }
+    lua_pop(L, 1);
 
-    if (!engine_of(L).renderer().light_layer_in_band(l.layer)) {
-        return luaL_error(L, "light.add 的 layer 不在任何已声明的带内");
+    // angle / spread / softness / falloff：spawn 可选（默认 0/0/2/1）；
+    // write 缺省保持。
+    const auto opt = [&](const char* name, float& dst, double def) {
+        lua_getfield(L, idx, name);
+        if (!lua_isnil(L, -1)) {
+            if (!lua_isnumber(L, -1)) {
+                lua_pop(L, 1);
+                luaL_error(L, "light 字段 %s 必须是数字", name);
+            }
+            dst = static_cast<float>(lua_tonumber(L, -1));
+        } else if (full) {
+            dst = static_cast<float>(def);
+        }
+        lua_pop(L, 1);
+    };
+    opt("angle", base.angle, 0.0);
+    opt("spread", base.spread, 0.0);
+    opt("softness", base.softness, 2.0);
+    opt("falloff", base.falloff, 1.0);
+
+    return base;
+}
+
+/// 把有限性检查补上：light 是 float 字段，Lua 给 double。
+/// 【为什么不在 l_light_read 里逐字段查】
+///   l_light_read 只做类型与范围；有限性是所有数值字段的统一规则，
+///   放在这里一次检查，避免某个字段漏查。
+bool l_light_finite(const light::light& l) {
+    return std::isfinite(l.x) && std::isfinite(l.y) &&
+           std::isfinite(l.radius) && std::isfinite(l.width) &&
+           std::isfinite(l.intensity) && std::isfinite(l.angle) &&
+           std::isfinite(l.spread) && std::isfinite(l.softness) &&
+           std::isfinite(l.falloff);
+}
+
+/// wag.light.spawn{...} -> handle
+int l_light_spawn(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    light::light l = l_light_read(L, 1, light::light{}, true);
+    if (!l_light_finite(l)) {
+        return luaL_error(L, "light 字段必须是有限数（NaN/Inf 非法）");
     }
-    if (engine_of(L).renderer().light_count() >= 4096) {
-        return luaL_error(L, "光源数超过硬上限 4096");
+    const std::uint64_t h = engine_of(L).renderer().light_pool().spawn(l);
+    if (h == light::invalid_handle) {
+        return luaL_error(L, "光池已满（容量 32767）");
     }
-    engine_of(L).renderer().light_add(l);
+    lua_pushnumber(L, static_cast<lua_Number>(h));
+    return 1;
+}
+
+/// wag.light.write(handle, {...})
+int l_light_write(lua_State* L) {
+    const lua_Integer raw = read_handle_arg(L, 1, "light.write 的 handle");
+    luaL_checktype(L, 2, LUA_TTABLE);
+    const std::uint64_t h = static_cast<std::uint64_t>(raw);
+    const light::light* old = engine_of(L).renderer().light_pool().try_get(h);
+    if (old == nullptr) {
+        return luaL_error(L, "light.write 的句柄已失效");
+    }
+    light::light l = l_light_read(L, 2, *old, false);
+    if (!l_light_finite(l)) {
+        return luaL_error(L, "light 字段必须是有限数（NaN/Inf 非法）");
+    }
+    if (!engine_of(L).renderer().light_write(h, l)) {
+        return luaL_error(L, "light.write 的句柄已失效");
+    }
     return 0;
 }
 
+/// wag.light.kill(handle)
+int l_light_kill(lua_State* L) {
+    const lua_Integer raw = read_handle_arg(L, 1, "light.kill 的 handle");
+    if (!engine_of(L).renderer().light_kill(static_cast<std::uint64_t>(raw))) {
+        return luaL_error(L, "light.kill 的句柄已失效");
+    }
+    return 0;
+}
+
+/// wag.light.alive(handle) -> boolean
+int l_light_alive(lua_State* L) {
+    // 查询类：非数字 / 非整数 ⇒ false，不报错。
+    const double n = lua_tonumber(L, 1);
+    lua_Integer raw = 0;
+    if (!exact_handle(n, raw)) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    lua_pushboolean(
+        L, engine_of(L).renderer().light_pool().alive(
+               static_cast<std::uint64_t>(raw)) ? 1 : 0);
+    return 1;
+}
+
+/// wag.light.submit(handles) -> 0
+///
+/// 【只接受数组】
+///   参数必须是表，且表的元素全部是句柄；不接受单个句柄、不接受灯定义表。
+///   整批原子：任何一项不合法 / 超 4096 / 重复，整批拒绝。
+int l_light_submit(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    const int n = static_cast<int>(lua_objlen(L, 1));
+
+    // 逐项读取句柄；数组内出现非句柄 ⇒ L3。
+    std::vector<std::uint64_t> handles;
+    handles.reserve(static_cast<std::size_t>(n));
+    for (int i = 1; i <= n; ++i) {
+        lua_rawgeti(L, 1, i);
+        if (!lua_isnumber(L, -1)) {
+            lua_pop(L, 1);
+            return luaL_error(L, "light.submit 的第 %d 项不是句柄", i);
+        }
+        const double v = lua_tonumber(L, -1);
+        lua_pop(L, 1);
+        lua_Integer raw = 0;
+        if (!exact_handle(v, raw)) {
+            return luaL_error(L, "light.submit 的第 %d 项不是精确句柄", i);
+        }
+        handles.push_back(static_cast<std::uint64_t>(raw));
+    }
+
+    light::submit_error err;
+    if (!engine_of(L).renderer().light_submit(
+            handles.data(), handles.size(), err)) {
+        switch (err.result) {
+        case light::submit_result::over_cap:
+            return luaL_error(L, "light.submit 超过本帧上限 4096");
+        case light::submit_result::invalid_handle:
+            return luaL_error(L, "light.submit 的第 %d 项句柄已失效",
+                              static_cast<int>(err.index) + 1);
+        case light::submit_result::duplicate:
+            return luaL_error(L, "light.submit 的第 %d 项重复提交",
+                              static_cast<int>(err.index) + 1);
+        default:
+            return luaL_error(L, "light.submit 失败");
+        }
+    }
+    return 0;
+}
+
+/// wag.light.add{...} —— 已退役（C-002）。
+///
+/// 【为什么不保留】
+///   C-002 明确：删除 `wag.light.add`，不保留别名；光池的入口是
+///   spawn + submit。保留旧入口会让“同一操作两条路”，而两条路迟早
+///   在行为上分歧（例如 add 不经过池，就无法被 submit 的 4096 累计
+///   与重复检查约束）。
+///
+/// 【本函数保留为“显式拒绝”】
+///   与其让旧脚本得到 `attempt to call a nil value`，不如给出明确说明：
+///   这样旧项目迁移时一眼能看到该改什么。
+int l_light_add(lua_State* L) {
+    return luaL_error(
+        L,
+        "wag.light.add 已退役：请改用 wag.light.spawn{...} 取得句柄，"
+        "再用 wag.light.submit{ handles } 提交");
+}
 /// wag.light.exposure(v)
 /// wag.light.band{ id, from, to }
 int l_light_band(lua_State* L) {
@@ -4248,6 +4496,11 @@ int l_light_stats(lua_State* L) {
     lua_setfield(L, -2, "commits");
     lua_pushnumber(L, static_cast<lua_Number>(r.light_fill_ratio_now()));
     lua_setfield(L, -2, "fill_ratio");
+    // C-005：池占用与峰值另报。
+    lua_pushinteger(L, static_cast<lua_Integer>(r.light_pool().alive_count()));
+    lua_setfield(L, -2, "pool_alive");
+    lua_pushinteger(L, static_cast<lua_Integer>(r.light_pool().peak_count()));
+    lua_setfield(L, -2, "pool_peak");
     return 1;
 }
 
@@ -4754,7 +5007,11 @@ void register_primitives(state& st, wag::engine& eng) {
 
  // wag.light —— 光照原语（2026-11-18）
     lua_newtable(L);
-    (lua_pushcclosure(L, (&l_light_add), 0), lua_setfield(L, -2, "add"));
+    (lua_pushcclosure(L, (&l_light_spawn), 0), lua_setfield(L, -2, "spawn"));
+    (lua_pushcclosure(L, (&l_light_write), 0), lua_setfield(L, -2, "write"));
+    (lua_pushcclosure(L, (&l_light_kill), 0), lua_setfield(L, -2, "kill"));
+    (lua_pushcclosure(L, (&l_light_alive), 0), lua_setfield(L, -2, "alive"));
+    (lua_pushcclosure(L, (&l_light_submit), 0), lua_setfield(L, -2, "submit"));
     (lua_pushcclosure(L, (&l_light_exposure), 0), lua_setfield(L, -2, "exposure"));
     (lua_pushcclosure(L, (&l_light_set_space), 0), lua_setfield(L, -2, "set_space"));
     (lua_pushcclosure(L, (&l_light_get_space), 0), lua_setfield(L, -2, "get_space"));

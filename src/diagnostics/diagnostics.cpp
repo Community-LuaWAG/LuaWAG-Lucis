@@ -389,8 +389,10 @@ void begin_session(const session_info& info) {
         append_json_string(s, info.project);
         s += ",\"engine\":";
         append_json_string(s, info.engine_version);
-        s += ",\"light\":{\"cap\":";
-        s += std::to_string(info.light_cap);
+        s += ",\"light\":{\"frame_cap\":";
+        s += std::to_string(info.light_frame_cap);
+        s += ",\"pool_cap\":";
+        s += std::to_string(info.light_pool_cap);
         s += ",\"bands\":";
         s += std::to_string(info.band_cap);
         s += ",\"fill_k\":";

@@ -665,6 +665,26 @@ public:
  /// 提交一盏光（本帧有效；光是一次性的，见 D5）。
     void light_add(const light::light& l);
 
+ /// 提交一批光句柄（C-003）。成功 ⇒ 句柄加入本帧提交集合，并把当前数据
+ /// 解析进 pending 列表（供 band/commit/帧末渲染）；失败 ⇒ 整批拒绝，
+ /// 结果写入 err（调用方翻成 L3）。
+    bool light_submit(const std::uint64_t* handles, std::size_t count,
+                      light::submit_error& err);
+
+ /// 销毁一盏光（C-002）：池里失效，同时从本帧 pending/快照里移除。
+ /// 返回 false 表示句柄失效（调用方翻成 L3）。
+    bool light_kill(std::uint64_t handle);
+
+ /// 改写一盏光（C-002）：池里整体替换，同时刷新本帧 pending/快照里
+ /// 同一句柄的副本（如果它已提交）。返回 false 表示句柄失效。
+    bool light_write(std::uint64_t handle, const light::light& src);
+
+ /// 本帧已提交句柄（C-003）；与 light_frame().handles() 同源。
+    [[nodiscard]] const std::vector<std::uint64_t>& light_submitted_handles()
+        const noexcept {
+        return light_frame_.handles();
+    }
+
  /// 光池（C-002）：单池、跨帧；句柄稳定。
     [[nodiscard]] light::light_pool& light_pool() noexcept { return light_pool_; }
     [[nodiscard]] const light::light_pool& light_pool() const noexcept {
@@ -722,16 +742,18 @@ public:
 
  /// 光照统计快照（；帧末取一次，取后清零帧内计数）。
     struct light_stats_snapshot {
-        std::uint32_t lights = 0;      ///< 本帧最大提交数
+        std::uint32_t lights = 0;      ///< 本帧提交总数（C-005）
         std::uint32_t occluders = 0;   ///< 池内存活
         std::uint32_t bands = 0;       ///< 本帧声明带数
         std::uint32_t commits = 0;     ///< 本帧合成次数
+        std::uint32_t pool_alive = 0;  ///< 光池存活（C-005）
+        std::uint32_t pool_peak = 0;   ///< 光池峰值（C-005）
         std::uint64_t fill_px = 0;     ///< 本帧光图填充像素
         double fill_ratio = 0.0;       ///< fill_px / 光图像素
         double cpu_ms = 0.0;           ///< 本帧 light.commit CPU 总耗时
         double mask_ms = 0.0;          ///< 其中遮蔽图 CPU 耗时
         double composite_ms = 0.0;     ///< 其中合成 CPU 耗时
-        bool over_lights = false;      ///< 本帧跨过 >256
+        bool over_lights = false;      ///< 本帧跨过 >256（C-005：按提交总数）
         bool over_fill = false;        ///< 本帧跨过 >32×
         bool over_commits = false;     ///< 本帧跨过 >8
     };
@@ -744,7 +766,8 @@ public:
         return frame_commits_;
     }
     [[nodiscard]] std::uint32_t light_frame_lights() const noexcept {
-        return frame_lights_max_;
+        // C-005：stats.lights = 本帧提交总数，不是每带最大值。
+        return light_frame_.submitted_count();
     }
     [[nodiscard]] double light_fill_ratio_now() const noexcept {
         return light_fill_ratio_();

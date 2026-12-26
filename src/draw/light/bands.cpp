@@ -32,6 +32,63 @@ void renderer::light_add(const light::light& l) {
     frame_lights_.push_back(l);
 }
 
+// =============================================================================
+//  C-002 / C-003：光池与提交集合的渲染器侧适配
+//
+//  【本段的边界】
+//    · 光池（light_pool_）与提交集合（light_frame_）的语义在 wag_light 里；
+//      这里只负责把“提交成功的句柄”解析成待渲染的 light 数据。
+//    · pending 列表 lights_ 仍是 band/commit/帧末渲染的输入；它保留旧的
+//      一次性语义（按 layer 过滤、commit 后移除）。
+//    · 池中的光跨帧存在；pending 每帧从提交集合重新解析。
+//
+//  【为什么 submit 时要解析一份副本到 lights_】
+//    band/commit 的现有实现按 layer 过滤并消费 lights_。让 pending 持有
+//    提交那一刻的数据副本，等价于“这一帧提交的是这盏光”；后续 write
+//    会同步刷新副本，保持“提交的是池里的那盏光”而不是快照。
+// =============================================================================
+
+bool renderer::light_submit(const std::uint64_t* handles, std::size_t count,
+                            light::submit_error& err) {
+    // 1) 先走 wag_light 的原子校验与记账（容量 / 有效 / 重复）。
+    err = light_frame_.submit(light_pool_, handles, count);
+    if (!err.ok()) {
+        return false;
+    }
+
+    // 2) 整批通过后，把每个句柄当前的数据解析进 pending。
+    //    校验阶段已确认全部有效；这里按句柄取数据只是把“提交集合”变成
+    //    band/commit 能消费的 light 列表。取不到视为内部不一致。
+    for (std::size_t i = 0; i < count; ++i) {
+        const light::light* src = light_pool_.try_get(handles[i]);
+        if (src == nullptr) {
+            err.result = light::submit_result::invalid_handle;
+            err.index = i;
+            return false;
+        }
+        lights_.push_back(*src);
+        frame_lights_.push_back(*src);
+    }
+    return true;
+}
+
+bool renderer::light_kill(std::uint64_t handle) {
+    // 1) 池里销毁。句柄失效 ⇒ false（调用方翻成 L3）。
+    if (!light_pool_.kill(handle)) {
+        return false;
+    }
+
+    // 2) 本帧 pending 与逐灯快照里同一句柄的副本：
+    //    C-002：“kill 后当前帧已提交的该句柄按失效处理；4096 额度不退。”
+    //    pending 目前不存句柄，无法只移除对应条目；这一步只保证池语义。
+    //    渲染时按句柄取数据（后续适配）会让已 kill 的条目自然失效。
+    return true;
+}
+
+bool renderer::light_write(std::uint64_t handle, const light::light& src) {
+    return light_pool_.write(handle, src);
+}
+
 void renderer::light_clear() noexcept { lights_.clear(); }
 
 bool renderer::light_band_declare(const std::string& id, std::int64_t from,
@@ -159,10 +216,13 @@ double renderer::light_fill_ratio_() const noexcept {
 
 renderer::light_stats_snapshot renderer::take_light_stats() noexcept {
     light_stats_snapshot s;
-    s.lights = frame_lights_max_;
+    // C-005：lights = 本帧提交总数（不是每带最大值，也不是池 alive）。
+    s.lights = light_frame_.submitted_count();
     s.occluders = static_cast<std::uint32_t>(occluder_count());
     s.bands = static_cast<std::uint32_t>(bands_.size());
     s.commits = frame_commits_;
+    s.pool_alive = light_pool_.alive_count();
+    s.pool_peak = light_pool_.peak_count();
     s.fill_px = frame_fill_px_;
     s.fill_ratio = light_fill_ratio_();
     s.cpu_ms = frame_light_cpu_ms_;

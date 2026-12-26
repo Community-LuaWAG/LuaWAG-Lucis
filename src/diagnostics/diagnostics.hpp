@@ -121,10 +121,11 @@ void write_error_line(const error_record& r) noexcept;
 struct session_info {
     std::string_view project;        ///< 工程目录名（今天恒为 `Luminosa`）
     std::string_view engine_version; ///< 软件版本；必须来自**构建配置的同一个变量**
-    // 光照配置
-    std::uint32_t light_cap = 4096;   ///< 光源硬上限
-    std::uint32_t band_cap = 64;      ///< 带数量上限
-    std::uint32_t fill_budget_k = 32; ///< 填充预算倍数
+    // 光照配置（C-005：两个上限分别报告）
+    std::uint32_t light_frame_cap = 4096; ///< 每帧提交上限
+    std::uint32_t light_pool_cap = 32767; ///< 光池容量
+    std::uint32_t band_cap = 64;          ///< 带数量上限
+    std::uint32_t fill_budget_k = 32;     ///< 填充预算倍数
 };
 
 /// 启动期调用一次：记下 `pid` / `started_at`，并写 `debug/session.json`。

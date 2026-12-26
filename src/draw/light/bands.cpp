@@ -178,7 +178,13 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
     // 【为什么在 commit 而不是 submit】
     //   submit 时带可能还没声明；而且“不在带内”的判定依赖本帧带集合。
     //   commit 是带边界，此时带集合已定，报错不会拖到帧末。
-    for (const light::light& l : lights_) {
+    //
+    // 【为什么先解析提交集合】
+    //   submit 不再把数据推进 lights_（见 light_submit 的说明），所以
+    //   检查对象必须是 resolve_submitted_lights_() 的结果，而不是
+    //   可能为空的 lights_。
+    const std::vector<light::light> live = resolve_submitted_lights_();
+    for (const light::light& l : live) {
         if (!light_layer_in_band(l.layer)) {
             err = "提交的光 layer=" + std::to_string(l.layer) +
                   " 不在任何已声明的 band 内";
@@ -192,11 +198,10 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
     };
     std::vector<light::light> selected;
     std::vector<light::light> rest;
-    selected.reserve(lights_.size());
+    selected.reserve(live.size());
     // 【提交集合是本帧唯一来源】lights_ 里保留的是“提交时解析的副本”；
     // 为了让 kill / write 的效果在本帧就生效，这里按提交集合重新解析。
     // 已 kill 的句柄被跳过（C-002）；未提交的池中光不参与（C-004）。
-    const std::vector<light::light> live = resolve_submitted_lights_();
     for (const light::light& l : live) {
         if (l.layer >= it->second.from && l.layer <= it->second.to) {
             selected.push_back(l);

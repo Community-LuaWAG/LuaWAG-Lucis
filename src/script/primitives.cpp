@@ -4639,9 +4639,14 @@ int l_light_stats(lua_State* L) {
 // ---- 遮挡者池 ----
 
 int l_light_occluders_new(lua_State* L) {
-    const char* name = luaL_checkstring(L, 1);
+    if (!lua_isstring(L, 1)) {
+        light_raise("light.occluders.new 的 name", luaL_typename(L, 1),
+                    "一个池名字符串", "light.occluders.new 的 name 不是字符串");
+    }
+    const char* name = lua_tostring(L, 1);
     if (!engine_of(L).renderer().light_occluders_new(name)) {
-        return luaL_error(L, "遮挡者池已存在：%s", name);
+        light_raise("light.occluders.new 的 name", name,
+                    "一个尚未存在的池名", "遮挡者池已存在");
     }
     return 0;
 }
@@ -4655,8 +4660,11 @@ light::occluder l_light_read_occluder(lua_State* L, int idx) {
     o.rot = static_cast<float>(l_light_opt_num(L, idx, "rot", 0.0));
     const double depth = l_light_opt_num(L, idx, "depth", 128.0);
     const double trans = l_light_opt_num(L, idx, "transmission", 0.0);
-    if (depth < 0.0 || depth > 255.0 || trans < 0.0 || trans > 255.0) {
-        luaL_error(L, "遮挡者的 depth/transmission 必须在 0..255");
+    if (depth < 0.0 || depth > 255.0) {
+        light_raise_field_range("depth", depth, "0..255");
+    }
+    if (trans < 0.0 || trans > 255.0) {
+        light_raise_field_range("transmission", trans, "0..255");
     }
     o.depth = static_cast<std::uint8_t>(depth);
     o.transmission = static_cast<std::uint8_t>(trans);
@@ -4669,38 +4677,59 @@ light::occluder l_light_read_occluder(lua_State* L, int idx) {
 }
 
 int l_light_occluders_spawn(lua_State* L) {
-    const char* name = luaL_checkstring(L, 1);
-    luaL_checktype(L, 2, LUA_TTABLE);
+    if (!lua_isstring(L, 1)) {
+        light_raise("light.occluders.spawn 的 name", luaL_typename(L, 1),
+                    "一个池名字符串", "light.occluders.spawn 的 name 不是字符串");
+    }
+    if (!lua_istable(L, 2)) {
+        light_raise_not_table(L, 2, "light.occluders.spawn 的定义");
+    }
+    const char* name = lua_tostring(L, 1);
     const light::occluder o = l_light_read_occluder(L, 2);
     const std::uint64_t h = engine_of(L).renderer().light_occluders_spawn(name, o);
     if (h == 0) {
-        return luaL_error(L, "遮挡者池不存在或已满：%s", name);
+        light_raise("light.occluders.spawn 的 name", name,
+                    "一个已存在且未满的遮挡者池（容量 32767）",
+                    "遮挡者池不存在或已满");
     }
     lua_pushnumber(L, static_cast<lua_Number>(h));
     return 1;
 }
 
 int l_light_occluders_write(lua_State* L) {
-    const std::uint64_t h = static_cast<std::uint64_t>(luaL_checknumber(L, 1));
-    luaL_checktype(L, 2, LUA_TTABLE);
+    const lua_Integer raw = read_handle_arg(L, 1, "light.occluders.write 的 handle");
+    if (!lua_istable(L, 2)) {
+        light_raise_not_table(L, 2, "light.occluders.write 的定义");
+    }
+    const std::uint64_t h = static_cast<std::uint64_t>(raw);
     const light::occluder o = l_light_read_occluder(L, 2);
     if (!engine_of(L).renderer().light_occluders_write(h, o)) {
-        return luaL_error(L, "遮挡者句柄已失效");
+        light_raise("light.occluders.write 的 handle", "句柄已失效",
+                    "一个仍存活的遮挡者句柄", "遮挡者句柄已失效");
     }
     return 0;
 }
 
 int l_light_occluders_kill(lua_State* L) {
-    const std::uint64_t h = static_cast<std::uint64_t>(luaL_checknumber(L, 1));
+    const lua_Integer raw = read_handle_arg(L, 1, "light.occluders.kill 的 handle");
+    const std::uint64_t h = static_cast<std::uint64_t>(raw);
     if (!engine_of(L).renderer().light_occluders_kill(h)) {
-        return luaL_error(L, "遮挡者句柄已失效");
+        light_raise("light.occluders.kill 的 handle", "句柄已失效",
+                    "一个仍存活的遮挡者句柄", "遮挡者句柄已失效");
     }
     return 0;
 }
 
 int l_light_occluders_alive(lua_State* L) {
-    const std::uint64_t h = static_cast<std::uint64_t>(luaL_checknumber(L, 1));
-    lua_pushboolean(L, engine_of(L).renderer().light_occluders_alive(h) ? 1 : 0);
+    // 查询类：非数字 / 非整数 ⇒ false，不报错。
+    const double n = lua_tonumber(L, 1);
+    lua_Integer raw = 0;
+    if (!exact_handle(n, raw)) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    lua_pushboolean(L, engine_of(L).renderer().light_occluders_alive(
+                           static_cast<std::uint64_t>(raw)) ? 1 : 0);
     return 1;
 }
 

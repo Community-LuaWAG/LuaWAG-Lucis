@@ -48,6 +48,19 @@ void renderer::ensure_render_target_(render_target& t, int w, int h, bool hdr) {
     if (t.fbo != 0 && t.w == w && t.h == h && t.hdr == hdr) {
         return;
     }
+ // 【保存并恢复调用前的 FBO 绑定】
+ // 建目标期间必须临时绑新 FBO；而本函数可能在场景目标仍绑定时被调用
+ // （第一次 commit 的光通道、selftest 等）。若像以前那样固定绑回 0，
+ // 调用方以为场景目标还在，实际后续绘制会落到默认帧缓冲。
+ // 这不是“第二路径”，而是把 GL 绑定状态还给调用方。
+ // 【自己正被绑着】若旧 FBO 就是当前绑定（重建同名目标），删掉后 GL 会自动
+ // 解绑；此时恢复 0，不能把一个已删除的名字再绑回去。
+    GLint prev_fbo = 0;
+    glGetIntegerv(static_cast<GLenum>(kFramebufferBinding), &prev_fbo);
+    const gl_api::uint_t old_fbo = t.fbo;
+    if (static_cast<gl_api::uint_t>(prev_fbo) == old_fbo) {
+        prev_fbo = 0;
+    }
     destroy_render_target_(t);
     while (gl_api::get_error() != gl_api::no_error) {
     }
@@ -75,10 +88,12 @@ void renderer::ensure_render_target_(render_target& t, int w, int h, bool hdr) {
                                    GL_TEXTURE_2D, t.tex, 0);
     if (gl_api::check_framebuffer_status(gl_api::framebuffer) !=
         gl_api::framebuffer_complete) {
-        gl_api::bind_framebuffer(gl_api::framebuffer, 0);
+        gl_api::bind_framebuffer(gl_api::framebuffer,
+                                 static_cast<gl_api::uint_t>(prev_fbo));
         fail_internal("渲染目标 FBO 不完整（尺寸或格式不被支持）");
     }
-    gl_api::bind_framebuffer(gl_api::framebuffer, 0);
+    gl_api::bind_framebuffer(gl_api::framebuffer,
+                             static_cast<gl_api::uint_t>(prev_fbo));
 
     if (gl_api::get_error() != gl_api::no_error) {
         fail_internal("渲染目标的纹理/FBO 创建失败");

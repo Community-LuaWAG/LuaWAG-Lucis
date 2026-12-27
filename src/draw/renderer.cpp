@@ -1352,6 +1352,10 @@ std::uint32_t renderer::load_shader(const std::string& name, const char* path) {
     s.u_params = gl_api::get_uniform_location(prog, "u_params");
     s.u_box = gl_api::get_uniform_location(prog, "u_box");
     s.u_tex_size = gl_api::get_uniform_location(prog, "u_tex_size");
+ // C-011：第二纹理槽；作者不声明就是 -1（不采样 kathetos 也合法）。
+    s.u_kathetos = gl_api::get_uniform_location(prog, "u_kathetos");
+ // C-011：`v_uv` → kathetos 归一化 UV 的仿射；与 `u_kathetos` 成对。
+    s.u_kathetos_uv = gl_api::get_uniform_location(prog, "u_kathetos_uv");
 
  // 【复用空槽】槽位下标固定；句柄 = 代数与槽位编码。
     std::uint32_t slot = 0;
@@ -1698,6 +1702,26 @@ void renderer::init_gl_resources_() {
     gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
                             static_cast<gl_api::int_t>(gl_api::clamp_to_edge));
 
+ // ---- 默认法线纹理（1×1，编码后的 (0,0,1)）----
+ // 【它为什么存在】C-012：颜色图没有 kathetos 关联时，场景 shader 的
+ // `u_kathetos`（单元 1）仍要有一个合法采样目标；像素按
+ // n = rgb * 2 - 1 编码 ⇒ (0,0,1) 是 (128,128,255)。
+ // 【为什么不复用白纹理】白纹理解码后是 (1,1,1)，不是中性法线；
+ // 复用会让"没有法线"的绘制项看起来像法线朝右上的表面。
+ // 【过滤与 clamp】与白纹理相同：NEAREST + clamp，1×1 上无数学差异，
+ // 只为关掉 mipmap 依赖与绕回。
+    gl_api::gen_textures(1, &default_kathetos_texture_);
+    gl_api::bind_texture(GL_TEXTURE_2D, default_kathetos_texture_);
+    const std::uint8_t normal_pixel[4] = {128, 128, 255, 255};
+    gl_api::tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, normal_pixel);
+    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
+                            static_cast<gl_api::int_t>(gl_api::clamp_to_edge));
+    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+                            static_cast<gl_api::int_t>(gl_api::clamp_to_edge));
+
  // ---- 帧级批状态初值：白纹理 + 尺寸倒数 (1,1) ----
     pending_tex_ = white_texture_;
     pending_inv_size_[0] = 1.0f;
@@ -1776,7 +1800,9 @@ void renderer::init_gl_resources_() {
 void renderer::collect_primitive_(const vertex* gpu, std::size_t count,
                                   std::int64_t layer, double z,
                                   gl_api::uint_t tex, double inv_w, double inv_h,
-                                  gl_api::uint_t shader_program) {
+                                  gl_api::uint_t shader_program,
+                                  const kathetos_binding& kath,
+                                  const gl_api::float_t normal_matrix[4]) {
  // 顶点进帧顶点池（fan 语义原样保留，发射时才展开 —— 保住档位算术）
     const std::uint32_t begin = static_cast<std::uint32_t>(frame_vertices_.size());
     frame_vertices_.insert(frame_vertices_.end(), gpu, gpu + count);
@@ -1806,6 +1832,12 @@ void renderer::collect_primitive_(const vertex* gpu, std::size_t count,
     for (int k = 0; k < 4; ++k) {
         item.params[k] = state_.params[k];
     }
+ // C-011：第二纹理槽与 UV 仿射快照；C-012：法线变换快照。
+    item.kathetos_tex = kath.tex;
+    for (int k = 0; k < 4; ++k) {
+        item.kathetos_uv[k] = kath.uv[k];
+        item.normal_matrix[k] = normal_matrix[k];
+    }
     item.sequence = ++creation_counter_;
     draw_items_.push_back(item);
     ++stat_primitives_;
@@ -1814,7 +1846,9 @@ void renderer::collect_primitive_(const vertex* gpu, std::size_t count,
 void renderer::collect_triangles_(const vertex* gpu, std::size_t count,
                                   std::int64_t layer, double z,
                                   gl_api::uint_t tex, double inv_w, double inv_h,
-                                  gl_api::uint_t shader_program) {
+                                  gl_api::uint_t shader_program,
+                                  const kathetos_binding& kath,
+                                  const gl_api::float_t normal_matrix[4]) {
     const std::uint32_t begin = static_cast<std::uint32_t>(frame_vertices_.size());
     frame_vertices_.insert(frame_vertices_.end(), gpu, gpu + count);
 
@@ -1842,6 +1876,12 @@ void renderer::collect_triangles_(const vertex* gpu, std::size_t count,
     item.params_set = state_.params_set;
     for (int k = 0; k < 4; ++k) {
         item.params[k] = state_.params[k];
+    }
+ // C-011：第二纹理槽与 UV 仿射快照；C-012：法线变换快照。
+    item.kathetos_tex = kath.tex;
+    for (int k = 0; k < 4; ++k) {
+        item.kathetos_uv[k] = kath.uv[k];
+        item.normal_matrix[k] = normal_matrix[k];
     }
     item.sequence = ++creation_counter_;
     draw_items_.push_back(item);
@@ -1899,6 +1939,11 @@ void renderer::sort_and_emit_draws_() {
     pending_tex_ = white_texture_;
     pending_inv_size_[0] = 1.0f;
     pending_inv_size_[1] = 1.0f;
+    pending_kathetos_tex_ = default_kathetos_texture_;
+    pending_kathetos_uv_[0] = 1.0f;
+    pending_kathetos_uv_[1] = 1.0f;
+    pending_kathetos_uv_[2] = 0.0f;
+    pending_kathetos_uv_[3] = 0.0f;
     pending_blend_ = blend_state::normal;
     pending_alpha_ = tex_alpha::normal;
     pending_vcolor_ = vertex_color_mode::mul;
@@ -1915,6 +1960,20 @@ void renderer::sort_and_emit_draws_() {
         const gl_api::uint_t item_tex =
             (item.tex != 0) ? item.tex : white_texture_;
         const bool tex_changed = (item_tex != pending_tex_);
+ // 【C-011：第二纹理槽也是批状态】换 kathetos 纹理 ⇒ 必须 flush。
+ // 无关联时统一落到默认法线纹理，保证比较稳定。
+        const gl_api::uint_t item_kath_tex = (item.kathetos_tex != 0)
+                                                 ? item.kathetos_tex
+                                                 : default_kathetos_texture_;
+        const bool kath_changed = (item_kath_tex != pending_kathetos_tex_);
+ // 【UV 仿射也是批状态】容器帧矩形不同 ⇒ 仿射不同 ⇒ 必须 flush。
+        bool kath_uv_changed = false;
+        for (int k = 0; k < 4; ++k) {
+            if (item.kathetos_uv[k] != pending_kathetos_uv_[k]) {
+                kath_uv_changed = true;
+                break;
+            }
+        }
  // 【UV 倒数也要独立判定】它原本只随纹理变化更新，但**自定义着色器**
  // 的纹理恒为白纹理（tex 不变），而变化的是 inv_size（四边形包围盒）⇒
  // 实测症状：`u_tex_inv_size` 一直是 1.0，`v_uv` 恒等于 (1,1)（整屏纯白）。
@@ -1940,8 +1999,8 @@ void renderer::sort_and_emit_draws_() {
             }
         }
 
-        if ((tex_changed || blend_changed || alpha_changed || vcolor_changed ||
-             fog_changed ||
+        if ((tex_changed || kath_changed || kath_uv_changed || blend_changed ||
+             alpha_changed || vcolor_changed || fog_changed ||
              shader_changed || params_changed || inv_changed) &&
             batch_index_count_ != 0) {
             flush_batch_();
@@ -1952,6 +2011,14 @@ void renderer::sort_and_emit_draws_() {
             pending_tex_ = item_tex;
  // （inv_size 的更新移到下面：它与纹理无关）
  // （inv_size 的更新移到下面：它与纹理无关）
+        }
+        if (kath_changed) {
+            pending_kathetos_tex_ = item_kath_tex;
+        }
+        if (kath_uv_changed) {
+            for (int k = 0; k < 4; ++k) {
+                pending_kathetos_uv_[k] = item.kathetos_uv[k];
+            }
         }
         if (inv_changed) {
             pending_inv_size_[0] = item.inv_size[0];
@@ -2059,8 +2126,16 @@ void renderer::flush_batch_() {
  // 【纹理 = 批状态的一员】发射时绑的是 `pending_tex_`（白纹理是它的兜底初值）。
  // 触发②（纹理变化就 flush）在 `sort_and_emit_draws_` 里判；
  // 这里只负责"把当前这套状态送走"。
+    gl_api::active_texture(0x84C0);
     gl_api::bind_texture(GL_TEXTURE_2D,
                          (pending_tex_ != 0) ? pending_tex_ : white_texture_);
+ // C-011：第二纹理槽 —— 1 号单元绑 kathetos（无关联时默认法线纹理兜底）。
+ // 这里对每个 flush 都显式绑定，理由与 0 号单元相同：缓存失效是静默错。
+    gl_api::active_texture(0x84C1);
+    gl_api::bind_texture(GL_TEXTURE_2D, (pending_kathetos_tex_ != 0)
+                                              ? pending_kathetos_tex_
+                                              : default_kathetos_texture_);
+    gl_api::active_texture(0x84C0);
     if (cs != nullptr) {
  // ---- 自定义着色器：一套自己的 uniform ----
         gl_api::uniform_matrix_3fv(cs->u_pixel_to_ndc, 1, 0, pixel_to_ndc_);
@@ -2091,6 +2166,16 @@ void renderer::flush_batch_() {
                 cs->u_tex_size,
                 (pending_inv_size_[0] > 0.0f) ? (1.0f / pending_inv_size_[0]) : 1.0f,
                 (pending_inv_size_[1] > 0.0f) ? (1.0f / pending_inv_size_[1]) : 1.0f);
+        }
+        if (cs->u_kathetos >= 0) {
+ // C-011：第二纹理槽固定绑 1 号单元；纹理本身在 flush 开头已绑。
+            gl_api::uniform_1i(cs->u_kathetos, 1);
+        }
+        if (cs->u_kathetos_uv >= 0) {
+ // C-011：颜色 UV → kathetos UV 的仿射；`v_uv * xy + zw`。
+            gl_api::uniform_4f(cs->u_kathetos_uv, pending_kathetos_uv_[0],
+                               pending_kathetos_uv_[1], pending_kathetos_uv_[2],
+                               pending_kathetos_uv_[3]);
         }
     } else {
         gl_api::uniform_matrix_3fv(uniform_pixel_to_ndc_[vi], 1,
@@ -2365,6 +2450,10 @@ void renderer::draw_mesh(std::uint64_t image, std::int64_t layer, double z,
  // 修正 = 收集时逐顶点变换（double 域算完才转 float，精度纪律同前）。
     const space::transform& tf = transform_;
     const std::size_t triangles = count / 3;
+    static constexpr gl_api::float_t kIdentityNormal[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+ // C-011：draw_mesh 也按颜色图查 kathetos；非容器路径不查帧表。
+    const kathetos_binding kath =
+        resolve_kathetos_(image, false, 0u, nullptr, tex_w, tex_h);
     for (std::size_t ti = 0; ti < triangles; ++ti) {
         vertex tri[3];
         for (std::size_t k = 0; k < 3; ++k) {
@@ -2398,7 +2487,7 @@ void renderer::draw_mesh(std::uint64_t image, std::int64_t layer, double z,
         collect_triangles_(tri, 3, layer, z, draw_tex,
                            (tex_w > 0.0) ? (1.0 / tex_w) : 1.0,
                            (tex_h > 0.0) ? (1.0 / tex_h) : 1.0,
-                           0); // draw_mesh 不接受自定义着色器（见函数入口的拒绝）
+                           0, kath, kIdentityNormal); // draw_mesh 不接受自定义着色器（见函数入口的拒绝）
     }
 }
 
@@ -2964,7 +3053,9 @@ std::uint64_t renderer::load_image_from_snapshot(const char* name,
 void renderer::collect_primitive_(const vertex* gpu, std::size_t count,
                                   std::int64_t layer, double z,
                                   gl_api::uint_t tex, double inv_w, double inv_h,
-                                  gl_api::uint_t shader_program) {
+                                  gl_api::uint_t shader_program,
+                                  const kathetos_binding& kath,
+                                  const gl_api::float_t normal_matrix[4]) {
     (void)gpu;
     (void)count;
     (void)layer;
@@ -2973,12 +3064,16 @@ void renderer::collect_primitive_(const vertex* gpu, std::size_t count,
     (void)inv_w;
     (void)inv_h;
     (void)shader_program;
+    (void)kath;
+    (void)normal_matrix;
 }
 
 void renderer::collect_triangles_(const vertex* gpu, std::size_t count,
                                   std::int64_t layer, double z,
                                   gl_api::uint_t tex, double inv_w, double inv_h,
-                                  gl_api::uint_t shader_program) {
+                                  gl_api::uint_t shader_program,
+                                  const kathetos_binding& kath,
+                                  const gl_api::float_t normal_matrix[4]) {
     (void)gpu;
     (void)count;
     (void)layer;
@@ -2987,6 +3082,8 @@ void renderer::collect_triangles_(const vertex* gpu, std::size_t count,
     (void)inv_w;
     (void)inv_h;
     (void)shader_program;
+    (void)kath;
+    (void)normal_matrix;
 }
 
 void renderer::sort_and_emit_draws_() {}
@@ -3258,7 +3355,11 @@ void renderer::draw_image(std::uint64_t image, std::int64_t layer, double z,
     };
 
  // ---- ⑤ 交给 draw_vertices（校验 / 变换 / 收集全复用）----
-    draw_vertices(image, layer, z, quad, 4);
+ // C-012：w/h 为负 = 镜像，法线随绘制一起镜像；2×2 只取符号。
+    const gl_api::float_t inv_normal[4] = {
+        (w < 0.0) ? -1.0f : 1.0f, 0.0f, 0.0f,
+        (h < 0.0) ? -1.0f : 1.0f};
+    draw_vertices_with_normal_(image, layer, z, quad, 4, inv_normal);
 }
 
 void renderer::draw_image_scaled(std::uint64_t image, std::int64_t layer, double z,
@@ -3294,7 +3395,11 @@ void renderer::draw_image_scaled(std::uint64_t image, std::int64_t layer, double
     };
 
  // ---- ④ 交给 draw_vertices：校验/变换/收集/排序全部复用同一份实现 ----
-    draw_vertices(image, layer, z, quad, 4);
+ // C-012：sx/sy 为负 = 镜像，法线一起镜像。
+    const gl_api::float_t mirror_normal[4] = {
+        (sx < 0.0) ? -1.0f : 1.0f, 0.0f, 0.0f,
+        (sy < 0.0) ? -1.0f : 1.0f};
+    draw_vertices_with_normal_(image, layer, z, quad, 4, mirror_normal);
 }
 
 void renderer::draw_container_quad(std::uint64_t image, std::uint32_t frame,
@@ -3344,6 +3449,19 @@ void renderer::draw_container_quad(std::uint64_t image, std::uint32_t frame,
     const double cy = y - h * 0.5;
     const double cr = std::cos(rot);
     const double sr = std::sin(rot);
+
+ // ---- ①b C-011：容器发射按颜色图查 kathetos；frame 同时索引两者 ----
+ // 帧数不一致在 resolve_kathetos_ 里绘制时 L3；这里只快照纹理与 UV 仿射。
+    const kathetos_binding kath =
+        resolve_kathetos_(image, true, frame, &fr, tex_w, tex_h);
+ // C-012：法线随容器 rot 旋转、随负 sx/sy 镜像。
+    const gl_api::float_t sx_sign = (sx < 0.0) ? -1.0f : 1.0f;
+    const gl_api::float_t sy_sign = (sy < 0.0) ? -1.0f : 1.0f;
+    const gl_api::float_t normal_matrix[4] = {
+        static_cast<gl_api::float_t>(cr) * sx_sign,
+        static_cast<gl_api::float_t>(-sr) * sy_sign,
+        static_cast<gl_api::float_t>(sr) * sx_sign,
+        static_cast<gl_api::float_t>(cr) * sy_sign};
 
  // ---- ③ 四角（世界坐标，绕中心旋转；rot=0 时与 draw_image_scaled 一致）----
     const double ox[4] = {-w * 0.5, w * 0.5, w * 0.5, -w * 0.5};
@@ -3396,6 +3514,12 @@ void renderer::draw_container_quad(std::uint64_t image, std::uint32_t frame,
     item.alpha = alpha;
     item.vcolor = vcolor;
     item.fog = fog_state{}; // 容器不吃雾
+ // C-011：容器发射也走第二纹理槽；C-012：法线变换随 rot / 负 sx/sy。
+    item.kathetos_tex = kath.tex;
+    for (int k = 0; k < 4; ++k) {
+        item.kathetos_uv[k] = kath.uv[k];
+        item.normal_matrix[k] = normal_matrix[k];
+    }
  // 容器发射走内建变体：不接受 shader 状态。
     item.shader_program = 0;
     item.sequence = ++creation_counter_;
@@ -3406,6 +3530,15 @@ void renderer::draw_container_quad(std::uint64_t image, std::uint32_t frame,
 
 void renderer::draw_vertices(std::uint64_t image, std::int64_t layer, double z,
                              const vertex* verts, std::size_t count) {
+ // 公开入口：法线变换恒等（没有 rot / 负 sx/sy 的语义；顶点是作者给的）。
+    static constexpr gl_api::float_t identity[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+    draw_vertices_with_normal_(image, layer, z, verts, count, identity);
+}
+
+void renderer::draw_vertices_with_normal_(std::uint64_t image, std::int64_t layer,
+                                          double z, const vertex* verts,
+                                          std::size_t count,
+                                          const gl_api::float_t normal_matrix[4]) {
  // ---- ⓪ z 必须是有限实数（L3；标量参数，先查它最便宜）----
     if (!std::isfinite(z)) {
         fail_z_not_finite("draw_vertices 的 z", z);
@@ -3560,19 +3693,23 @@ void renderer::draw_vertices(std::uint64_t image, std::int64_t layer, double z,
  // 【排序与发射】在 end_frame 统一做（sort_and_emit_draws_）：
  // 容量决定发射时的 flush 次数，不改变本调用的正确性与顺序。
  // 【纹理进批状态】同一个纹理的所有绘制项会连成一批；换纹理 ⇒ flush（触发②）。
+ // 【kathetos 关联】C-011：非容器绘制不查帧表，整图归一化 UV 原样映射；
+ //   关联悬空在这里 L3（绘制时才报）。
  // =====================================================================
+    const kathetos_binding kath =
+        resolve_kathetos_(image, false, 0u, nullptr, tex_w, tex_h);
     if (shader_mode) {
         const float du = uv_max_u - uv_min_u;
         const float dv = uv_max_v - uv_min_v;
         collect_primitive_(gpu, count, layer, z, draw_tex,
                            (du > 0.0f) ? (1.0 / static_cast<double>(du)) : 1.0,
                            (dv > 0.0f) ? (1.0 / static_cast<double>(dv)) : 1.0,
-                           shader_program);
+                           shader_program, kath, normal_matrix);
     } else {
         collect_primitive_(gpu, count, layer, z, draw_tex,
                            (tex_w > 0.0) ? (1.0 / tex_w) : 1.0,
                            (tex_h > 0.0) ? (1.0 / tex_h) : 1.0,
-                           0);
+                           0, kath, normal_matrix);
     }
 }
 
@@ -3691,9 +3828,13 @@ void renderer::draw_frozen_snapshot() {
  // ⇒ 临时把状态覆盖归零，收集完立刻还原（脚本的状态栈不受影响）。
     const draw_state_override saved = state_;
     state_ = draw_state_override{};
+ // 冻结画面是屏幕快照，不是图片资源：没有 kathetos 关联，法线恒等。
+    static constexpr kathetos_binding kNoKathetos{};
+    static constexpr gl_api::float_t kIdentityNormal[4] = {1.0f, 0.0f, 0.0f, 1.0f};
     collect_primitive_(quad, 4, std::numeric_limits<std::int64_t>::min(), 0.0,
                        frozen_color_tex_, 1.0 / static_cast<double>(frozen_w_),
-                       1.0 / static_cast<double>(frozen_h_), 0);
+                       1.0 / static_cast<double>(frozen_h_), 0, kNoKathetos,
+                       kIdentityNormal);
     state_ = saved;
 }
 

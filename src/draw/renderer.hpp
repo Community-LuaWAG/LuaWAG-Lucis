@@ -1663,6 +1663,17 @@ private:
     gl_api::uint_t pending_tex_ = 0;
     gl_api::float_t pending_inv_size_[2] = {1.0f, 1.0f};
 
+ /// 发射时当前绑在 1 号单元的 `kathetos` 纹理（C-011 批状态）。
+ /// 【为什么单独一个 pending】它是第二采样器：纹理变了必须 flush。
+ /// 【无关联时用默认法线纹理】1×1、像素 (128,128,255,255)，
+ ///   解码后是 (0,0,1)；自定义场景 shader 采样 u_kathetos 时得到中性法线。
+    gl_api::uint_t pending_kathetos_tex_ = 0;
+ /// 1×1 默认法线纹理（C-012：有数据未喂 kathetos 写默认法线）。
+    gl_api::uint_t default_kathetos_texture_ = 0;
+ /// 发射时当前的 `u_kathetos_uv`（C-011）：`v_uv * xy + zw`。
+ /// 【也是批状态】容器帧矩形不同 ⇒ 变换不同 ⇒ 必须 flush。
+    gl_api::float_t pending_kathetos_uv_[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+
  /// 发射时当前生效的混合状态（flush 触发②的另一半，2026-10-18）。
  /// 【帧初值】`Normal` —— 与"批缓冲里没有东西"时的心智模型一致。
     blend_state pending_blend_ = blend_state::normal;
@@ -1799,6 +1810,19 @@ private:
  /// 删除退役的着色器 program（`end_frame()` 在 flush 之后调用）。
     void flush_retired_shaders_();
 
+ /// `kathetos` 关联在**一次绘制收集时**解析出的绑定（C-011）。
+ ///
+ /// 【为什么不是句柄】绘制项必须活到帧末；若中间同名覆盖/卸载，句柄会失效，
+ ///   而纹理本身在本帧仍可采样。⇒ 收集时把纹理与 UV 变换**快照**进绘制项。
+ /// 【UV 变换】把颜色纹理的归一化 UV（`v_uv`）映射到 kathetos 图的归一化 UV：
+ ///   `kat_uv = v_uv * uv.xy + uv.zw`。帧矩形不一致时这是唯一正确的映射：
+ ///   颜色帧的 0..1 对应 kathetos 帧的 0..1，不要求像素对齐（C-011）。
+ /// 【tex == 0】没有关联；法线缓冲写默认法线，场景 shader 绑默认法线纹理。
+    struct kathetos_binding {
+        gl_api::uint_t tex = 0; ///< 解析后的 kathetos 纹理；0 = 无关联
+        gl_api::float_t uv[4] = {1.0f, 1.0f, 0.0f, 0.0f}; ///< 归一化 UV 仿射
+    };
+
  /// 把一笔校验合格的图元**收集**进帧绘制列表（排序在 end_frame 统一做）。
  ///
  /// 【前置条件】数据已整批校验合格、已变换到窗口像素；n ≤ shape_vertex_limit。
@@ -1808,16 +1832,47 @@ private:
  /// @param tex 本次绘制用的纹理（0 = 白纹理）
  /// @param inv_w/h 该纹理尺寸的倒数（发射时上传为 `u_tex_inv_size`）
  /// @param shader_program 已解析的自定义着色器 program（0 = 内建变体）
+ /// @param kath 颜色图对应的 kathetos 绑定（C-011；0 = 无关联）
+ /// @param normal_matrix 对象空间法线 → 世界法线的 2×2（行主序；C-012）
     void collect_primitive_(const vertex* gpu, std::size_t count,
                             std::int64_t layer, double z,
                             gl_api::uint_t tex, double inv_w, double inv_h,
-                            gl_api::uint_t shader_program);
+                            gl_api::uint_t shader_program,
+                            const kathetos_binding& kath,
+                            const gl_api::float_t normal_matrix[4]);
 
  /// 把一次收集（三角形列表语义）追进帧绘制列表。拓扑 = 三角形列表。
     void collect_triangles_(const vertex* gpu, std::size_t count,
                             std::int64_t layer, double z,
                             gl_api::uint_t tex, double inv_w, double inv_h,
-                            gl_api::uint_t shader_program);
+                            gl_api::uint_t shader_program,
+                            const kathetos_binding& kath,
+                            const gl_api::float_t normal_matrix[4]);
+
+ /// 解析颜色图的 `kathetos` 关联并算出 UV 仿射变换（C-011）。
+ ///
+ /// 【绘制时 L3 的两处】① 关联存在但 kathetos 句柄已失效；② 容器绘制
+ ///   同时使用两边的帧表且帧数不相等。
+ /// 【帧表】`use_frame == false`（draw_image / draw_quad / draw_vertices /
+ ///   draw_mesh）不查帧表：整图对整图，归一化 UV 原样映射。
+ ///   `use_frame == true`（容器发射）按 C-011：颜色图有帧表且 kathetos 图
+ ///   有帧表时帧数必须相等；kathetos 无帧表则用整图。
+    [[nodiscard]] kathetos_binding resolve_kathetos_(
+        std::uint64_t color_image, bool use_frame, std::uint32_t frame,
+        const frame_rect* color_rect, double color_w, double color_h) const;
+
+ /// 该图片是否有**显式帧表**（与 `image_frame_count` 的"无表 = 1"区分）。
+    [[nodiscard]] bool image_has_frames_(std::uint64_t handle) const;
+
+ /// `draw_vertices` 的内部实现：额外携带法线 2×2 变换（C-012）。
+ ///
+ /// 【为什么另开一个私有函数】公开入口的语义不变（恒等变换）；
+ ///   `draw_image` / `draw_image_scaled` 的负 w/h / sx/sy 是镜像，
+ ///   法线必须一起镜像，但它们的顶点是拼出来的，只有调用点知道符号。
+    void draw_vertices_with_normal_(std::uint64_t image, std::int64_t layer,
+                                    double z, const vertex* verts,
+                                    std::size_t count,
+                                    const gl_api::float_t normal_matrix[4]);
 
  /// 把当前 shader 状态解析成 program；0 = 内建。
  ///
@@ -1900,6 +1955,11 @@ private:
         gl_api::int_t u_resolution = -1;
         gl_api::int_t u_params = -1;
         gl_api::int_t u_tex_size = -1;
+ /// 场景 shader 的第二纹理槽（C-008b/C-011）：`u_kathetos`，单元 1。
+ /// 【没有声明就是 -1】作者可以选择不采样 kathetos；引擎不要求声明。
+        gl_api::int_t u_kathetos = -1;
+ /// `v_uv` → kathetos 归一化 UV 的仿射（C-011/C-030）：`v_uv * xy + zw`。
+        gl_api::int_t u_kathetos_uv = -1;
  /// 渲染盒（像素矩形；y 以帧缓冲左下为原点）—— 2026-11-16 新增（C3）。
  ///
  /// 【为什么给着色器】`v_uv` 覆盖的是**那个四边形**，而 `u_box` 覆盖的是
@@ -2012,6 +2072,15 @@ private:
  /// 【为什么存 program 而不是句柄】卸载会让句柄立刻失效，但本帧已收集的
  /// 绘制项必须仍能画完 ⇒ 句柄在收集时解析、program 活到帧末才删。
         gl_api::uint_t shader_program = 0;
+ /// 本次绘制的第二纹理槽（C-011）：颜色图关联的 `kathetos` 纹理。
+ /// 【0 = 无关联】正常绘制仍会写默认法线；场景 shader 绑默认法线纹理。
+        gl_api::uint_t kathetos_tex = 0;
+ /// `v_uv`（颜色纹理归一化 UV）→ kathetos 归一化 UV 的仿射：
+ /// `kat_uv = v_uv * kathetos_uv.xy + kathetos_uv.zw`（C-011 帧矩形不一致）。
+        gl_api::float_t kathetos_uv[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+ /// 对象空间法线 → 世界法线的 2×2（行主序 m00,m01,m10,m11）。
+ /// 【只含旋转/镜像】C-012：法线随绘制旋转、镜像；不含平移与缩放量。
+        gl_api::float_t normal_matrix[4] = {1.0f, 0.0f, 0.0f, 1.0f};
  /// `u_params` 是否被显式设置过，以及它的 4 个值。
         bool params_set = false;
         float params[4] = {0.0f, 0.0f, 0.0f, 0.0f};

@@ -408,6 +408,129 @@ bool renderer::image_kathetos(std::uint64_t color_handle,
     return true;
 }
 
+bool renderer::image_has_frames_(std::uint64_t handle) const {
+    const std::uint32_t slot = static_cast<std::uint32_t>(handle & 0x1FFFFFu);
+    const std::uint32_t gen = static_cast<std::uint32_t>(handle >> 21);
+    if (slot >= images_.size()) {
+        return false;
+    }
+    const image_slot& s = images_[slot];
+    if (s.gen == 0 || s.gen != gen || s.tex == 0) {
+        return false;
+    }
+    return !s.frames.empty();
+}
+
+renderer::kathetos_binding renderer::resolve_kathetos_(
+    std::uint64_t color_image, bool use_frame, std::uint32_t frame,
+    const frame_rect* color_rect, double color_w, double color_h) const {
+ // 【无关联是常态】不是错误：颜色图没有挂 kathetos 时，法线缓冲写默认法线，
+ //   场景 shader 绑默认法线纹理（C-012：有数据未喂 kathetos 写 (0,0,1)）。
+    kathetos_binding out;
+    if (color_image == 0) {
+        return out;
+    }
+    std::uint64_t kath = 0;
+    if (!image_kathetos(color_image, kath) || kath == 0) {
+        return out;
+    }
+ // 【绘制时 L3：悬空引用】C-011：卸载/同名覆盖后关联保持悬空，查询可见，
+ //   绘制时必须报错，不能静默退回默认法线。
+    gl_api::uint_t kath_tex = 0;
+    double kath_w = 0.0;
+    double kath_h = 0.0;
+    if (!image_texture_(kath, kath_tex, kath_w, kath_h)) {
+        error_value e;
+        e.cls = error_class::boundary_validation;
+        e.where = "绘制时的 kathetos 关联";
+        e.got = "颜色图 " + image_desc_(color_image) +
+                " 关联的 kathetos 句柄 " + std::to_string(kath) +
+                "（" + image_desc_(kath) + "）";
+        e.want = "仍有效的图片句柄；kathetos 图卸载或同名覆盖后旧关联不会自动清除";
+        e.sentence = "绘制项引用了已失效的 kathetos 图";
+        fail_boundary(e);
+    }
+    out.tex = kath_tex;
+
+ // 【非容器绘制不查帧表】C-010/C-011：draw_image / draw_quad / draw_vertices /
+ //   draw_mesh 直接用 UV；整图对整图，归一化 UV 原样映射。
+    if (!use_frame || color_rect == nullptr) {
+        return out;
+    }
+
+ // ---- 容器发射：C-011 的帧表规则 ----
+ // 颜色图无帧表 ⇒ 整图；kathetos 有帧表时必须恰好 1 帧（否则无法与颜色图
+ // 同帧对应），这一点按 C-007「若有帧表，帧数必须与颜色图一致」执行。
+    const bool color_has_frames = image_has_frames_(color_image);
+    const bool kath_has_frames = image_has_frames_(kath);
+    const std::uint32_t color_frames = image_frame_count(color_image);
+    const std::uint32_t kath_frames = image_frame_count(kath);
+    if (kath_has_frames && color_has_frames && color_frames != kath_frames) {
+        error_value e;
+        e.cls = error_class::boundary_validation;
+        e.where = "容器绘制时的 kathetos 帧表";
+        e.got = "颜色图 " + image_desc_(color_image) + " 有 " +
+                std::to_string(color_frames) + " 帧；kathetos 图 " +
+                image_desc_(kath) + " 有 " + std::to_string(kath_frames) + " 帧";
+        e.want = "帧数相等；或让 kathetos 图不挂帧表（整图一张法线）";
+        e.sentence = "颜色图与 kathetos 图的帧数不一致";
+        fail_boundary(e);
+    }
+    if (kath_has_frames && !color_has_frames && kath_frames != 1u) {
+        error_value e;
+        e.cls = error_class::boundary_validation;
+        e.where = "容器绘制时的 kathetos 帧表";
+        e.got = "颜色图 " + image_desc_(color_image) + " 无帧表；kathetos 图 " +
+                image_desc_(kath) + " 有 " + std::to_string(kath_frames) + " 帧";
+        e.want = "颜色图无帧表时 kathetos 不挂帧表（整图一张法线），或只挂 1 帧";
+        e.sentence = "颜色图无帧表而 kathetos 图有多帧";
+        fail_boundary(e);
+    }
+
+ // ---- 取两边各自的采样矩形（像素）----
+ // 颜色图无帧表时 color_rect 由 draw_container_quad 传整图矩形；这里再以
+ // image_has_frames_ 为准，避免把「无表 frame=0」误当成帧表。
+    frame_rect cr{0u, 0u, static_cast<std::uint32_t>(color_w),
+                  static_cast<std::uint32_t>(color_h)};
+    if (color_has_frames) {
+        cr = *color_rect;
+    }
+    frame_rect kr{0u, 0u, static_cast<std::uint32_t>(kath_w),
+                  static_cast<std::uint32_t>(kath_h)};
+    if (kath_has_frames) {
+ // 帧数相等已在上面校验；若还取不到，属于内部不一致，按 L3 报出。
+        if (!image_frame_rect(kath, frame, kr)) {
+            error_value e;
+            e.cls = error_class::boundary_validation;
+            e.where = "容器绘制时的 kathetos 帧号";
+            e.got = "frame=" + std::to_string(frame) + "（kathetos 帧数 " +
+                    std::to_string(kath_frames) + "）";
+            e.want = "0 <= frame < kathetos 帧数";
+            e.sentence = "kathetos 图的帧号越界";
+            fail_boundary(e);
+        }
+    }
+
+ // ---- 归一化 UV 仿射 ----
+ // v_uv 是颜色图**整张纹理**的归一化 UV（顶点着色器除以颜色图尺寸）。
+ // 把颜色帧矩形内的局部 UV 映射到 kathetos 帧矩形；矩形不同也可以。
+    const double cw = std::max(1.0, color_w);
+    const double ch = std::max(1.0, color_h);
+    const double kw = std::max(1.0, kath_w);
+    const double kh = std::max(1.0, kath_h);
+    const double crw = std::max(1.0, static_cast<double>(cr.w));
+    const double crh = std::max(1.0, static_cast<double>(cr.h));
+    out.uv[0] = static_cast<gl_api::float_t>((cw * kr.w) / (crw * kw));
+    out.uv[1] = static_cast<gl_api::float_t>((ch * kr.h) / (crh * kh));
+    out.uv[2] = static_cast<gl_api::float_t>(
+        (static_cast<double>(kr.x) -
+         static_cast<double>(cr.x) * static_cast<double>(kr.w) / crw) / kw);
+    out.uv[3] = static_cast<gl_api::float_t>(
+        (static_cast<double>(kr.y) -
+         static_cast<double>(cr.y) * static_cast<double>(kr.h) / crh) / kh);
+    return out;
+}
+
 void renderer::collect_quad(std::uint64_t image, std::int64_t layer, double z,
                             const double xy[8], double u0, double v0,
                             double u1, double v1) {

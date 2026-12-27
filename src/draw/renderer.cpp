@@ -2447,6 +2447,9 @@ void renderer::unload_image_slot_(std::uint32_t slot) {
     s.frames.clear();
     s.ax = 0.0f;
     s.ay = 0.0f;
+ // C-010/C-011：kathetos 关联是“这张图”的属性；槽位复用必须清零，
+ // 否则新图片会继承旧图片的 kathetos（image.kathetos 查询说谎、绘制取错图）。
+    s.kathetos = 0;
     image_free_.push_back(slot);
 }
 
@@ -2694,6 +2697,8 @@ std::uint64_t renderer::load_image_from_file(const char* name, const char* path)
     s.frames.clear();
     s.ax = 0.0f;
     s.ay = 0.0f;
+ // C-010/C-011：新图落槽（含复用槽位）时清 kathetos，避免继承旧关联。
+    s.kathetos = 0;
     s.tex = tex;
     s.width = static_cast<std::uint32_t>(px_w);
     s.height = static_cast<std::uint32_t>(px_h);
@@ -2855,6 +2860,8 @@ std::uint64_t renderer::load_image_from_snapshot(const char* name,
     s.frames.clear();
     s.ax = 0.0f;
     s.ay = 0.0f;
+ // C-010/C-011：快照图落槽（含复用槽位）时清 kathetos。
+    s.kathetos = 0;
     if (s.gen == 0) {
         s.gen = 1; // 复用槽的代数已在卸载时 +1；新槽从 1 起
     }

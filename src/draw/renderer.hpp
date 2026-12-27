@@ -986,6 +986,23 @@ public:
     [[nodiscard]] bool image_anchor(std::uint64_t handle, double& out_ax,
                                     double& out_ay) const;
 
+ /// 设 / 清 `kathetos`（法线贴图 / 逐像素方向数据）关联（C-010）。
+ ///
+ /// 【参数】`color_handle` 必须是有效且非保留的图片；`kathetos_handle == 0`
+ ///   表示清除，否则必须是有效且非保留的图片。允许 `kathetos == color`
+ ///   （自关联；引擎不解释、不递归）。
+ /// 【错误】color / kathetos 无效或保留 ⇒ L3（`fail_boundary`）。
+ /// 【语义】只写关联字段：不 flush、不查帧表、不验证尺寸（C-010/C-011）。
+    void set_image_kathetos(std::uint64_t color_handle,
+                            std::uint64_t kathetos_handle);
+
+ /// 查 `kathetos` 关联（查询语义：`color_handle` 无效 / 保留 ⇒ false，不报错）。
+ ///
+ /// 【出参】`out_kathetos` = 存储的句柄；0 = 没有关联。即使 kathetos 图已
+ ///   失效，也原样返回存储句柄（C-010 悬空引用可见）。
+    [[nodiscard]] bool image_kathetos(std::uint64_t color_handle,
+                                      std::uint64_t& out_kathetos) const;
+
  /// 把**整个帧缓冲**清成信箱色（不做任何别的事）。
  ///
  /// @param pixel_w 帧缓冲宽（物理像素）
@@ -1562,6 +1579,16 @@ private:
  /// 【为什么挂在图片上而不是独立对象】 把容器钉死 64 B，加不了 group 字段；
  /// 而"组名 = 图片名"让 `image_by_name_` 直接复用。
         std::vector<frame_rect> frames;
+ /// **`kathetos` 关联**（C-010/C-011）：颜色图对应的法线贴图 / 逐像素方向数据句柄。
+ /// 0 = 没有关联。存的是**句柄本身**，不是解析后的纹理。
+ ///
+ /// 【为什么存句柄而不是纹理】C-010 的“悬空引用可见”：kathetos 图被卸载 /
+ ///   同名覆盖后，查询仍返回存储句柄；是否可用由 `image.size` 判断，绘制时
+ ///   才 L3。若这里存纹理，卸载后就只能返回 0，违背“查询返回存储句柄”。
+ /// 【整张图一个】与锚点一样是资源属性，不逐帧；帧表由两张图各自的
+ ///   `frames` 提供，容器发射时按 `frame` 同时索引（C-011）。
+ /// 【槽位复用清零】unload / 覆盖 / 新图落槽时必须清 0，否则新图会继承旧关联。
+        std::uint64_t kathetos = 0;
  /// **锚点**（，2026-11-17）：归一化 0..1，默认 (0,0) = 左上。
  ///
  /// 【整张图一个】不逐帧 —— 逐帧动画还变锚点会让"轴心"变成运动的一部分。

@@ -130,6 +130,9 @@ std::uint64_t renderer::create_image_from_rgba(const char* name, int w, int h,
     s.frames.clear();
     s.ax = 0.0f;
     s.ay = 0.0f;
+ // C-010/C-011：图集页落槽时清 kathetos（图集页是保留名，关联不会用到，
+ // 但“槽位复用清属性”这条规则要一致，不能漏一条路径）。
+    s.kathetos = 0;
     s.tex = tex;
     s.width = static_cast<std::uint32_t>(w);
     s.height = static_cast<std::uint32_t>(h);
@@ -315,6 +318,93 @@ bool renderer::image_anchor(std::uint64_t handle, double& out_ax,
     }
     out_ax = static_cast<double>(s.ax);
     out_ay = static_cast<double>(s.ay);
+    return true;
+}
+
+void renderer::set_image_kathetos(std::uint64_t color_handle,
+                                  std::uint64_t kathetos_handle) {
+ // ---- ① 颜色图：必须是仍有效、且不是引擎保留图 ----
+ // 【为什么这里报 L3 而不是像 anchor 那样在 Lua 层 luaL_error】
+ //   C-010 明确“设置 / 清除是命令”：color 无效 / 保留、kathetos 无效 / 保留
+ //   都按 L3。fail_boundary 才会被 pcall 接住并保留 where / got / want；
+ //   luaL_error 在边界层会按 L2 处理，且丢诊断字段。
+    gl_api::uint_t color_tex = 0;
+    double color_w = 0.0;
+    double color_h = 0.0;
+    if (!image_texture_(color_handle, color_tex, color_w, color_h)) {
+        error_value e;
+        e.cls = error_class::boundary_validation;
+        e.where = "image.kathetos 的 color_handle";
+        e.got = image_desc_(color_handle);
+        e.want = "一个仍有效的图片句柄（同名覆盖 / 卸载后旧句柄失效）";
+        e.sentence = "给失效的颜色图设置 kathetos 关联";
+        fail_boundary(e);
+    }
+    const std::uint32_t color_slot =
+        static_cast<std::uint32_t>(color_handle & 0x1FFFFFu);
+    if (is_reserved_image_name(images_[color_slot].name.c_str())) {
+        error_value e;
+        e.cls = error_class::boundary_validation;
+        e.where = "image.kathetos 的 color_handle";
+        e.got = images_[color_slot].name;
+        e.want = "作者图片（引擎保留的字体图集页不能作为颜色图）";
+        e.sentence = "对引擎保留图片设置 kathetos 关联";
+        fail_boundary(e);
+    }
+
+ // ---- ② kathetos 句柄：0 = 清除；否则必须是仍有效、非保留的图片 ----
+    if (kathetos_handle != 0) {
+        gl_api::uint_t kath_tex = 0;
+        double kath_w = 0.0;
+        double kath_h = 0.0;
+        if (!image_texture_(kathetos_handle, kath_tex, kath_w, kath_h)) {
+            error_value e;
+            e.cls = error_class::boundary_validation;
+            e.where = "image.kathetos 的 kathetos_handle";
+            e.got = image_desc_(kathetos_handle);
+            e.want = "一个仍有效的图片句柄（或 0 清除；nil 在 Lua 层转成 0）";
+            e.sentence = "kathetos 句柄已失效";
+            fail_boundary(e);
+        }
+        const std::uint32_t kath_slot =
+            static_cast<std::uint32_t>(kathetos_handle & 0x1FFFFFu);
+        if (is_reserved_image_name(images_[kath_slot].name.c_str())) {
+            error_value e;
+            e.cls = error_class::boundary_validation;
+            e.where = "image.kathetos 的 kathetos_handle";
+            e.got = images_[kath_slot].name;
+            e.want = "作者图片（引擎保留的字体图集页不能作为 kathetos 图）";
+            e.sentence = "对引擎保留图片设置 kathetos 关联";
+            fail_boundary(e);
+        }
+    }
+
+ // ---- ③ 落字段：只写句柄 ----
+ // 【不查帧表 / 不查尺寸】C-010 / C-011 已定：帧表可能在关联之后才
+ //   define_frames；尺寸与帧数不匹配在绘制时才 L3。这里只存句柄。
+ // 【不 flush / 不进排序键】它是批状态（C-011）：发射时换纹理才 flush。
+    images_[color_slot].kathetos = kathetos_handle;
+}
+
+bool renderer::image_kathetos(std::uint64_t color_handle,
+                              std::uint64_t& out_kathetos) const {
+    const std::uint32_t slot =
+        static_cast<std::uint32_t>(color_handle & 0x1FFFFFu);
+    const std::uint32_t gen =
+        static_cast<std::uint32_t>(color_handle >> 21);
+    if (slot >= images_.size()) {
+        return false;
+    }
+    const image_slot& s = images_[slot];
+    if (s.gen == 0 || s.gen != gen) {
+        return false;
+    }
+ // C-010：查询对保留图返回 nil（不报错），不采用 anchor 的 L3 例外。
+    if (is_reserved_image_name(s.name.c_str())) {
+        return false;
+    }
+ // 悬空引用可见：即使存储的 kathetos 句柄已失效，也原样返回。
+    out_kathetos = s.kathetos;
     return true;
 }
 

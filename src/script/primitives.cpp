@@ -2584,6 +2584,129 @@ int l_image_anchor(lua_State* L) {
     return 0;
 }
 
+// -----------------------------------------------------------------------------
+// wag.image.kathetos —— 法线贴图（逐像素方向数据）关联（C-010 / C-011）
+//
+// 形状与 wag.image.anchor 同形：单函数 + 参数个数。
+//   wag.image.kathetos(color)              -> kathetos_handle | nil  （查询）
+//   wag.image.kathetos(color, kathetos)    -> 无返回值              （设置）
+//   wag.image.kathetos(color, nil)         -> 无返回值              （清除）
+//
+// 【为什么用参数个数而不是两个函数】与 anchor 同一条：同一个资源属性、
+//   同一个查询/设置对象；分成 query/set 两个名字会让“设置和查询用错一个”
+//   变成静默错误。
+// 【为什么清除只认 nil】0 是无效句柄 ⇒ L3（C-010）。若把 0 当清除，
+//   调用方传错句柄时会静默清除关联，而不是得到错误。
+// 【为什么设置/清除是命令】C-010 已定：color 无效/保留、kathetos 无效/保留、
+//   参数多于 2 个 ⇒ L3；Lua 层只做类型与参数个数，句柄校验交给 renderer
+//   （与 anchor 相同分工）。
+// 【查询是纯查询】color 无效、不是精确整数、或属于保留图 ⇒ 返回 nil，不报错。
+//   注意：设置/清除保留图是 L3，查询保留图是 nil —— 这是 C-010 的明确例外，
+//   与 anchor 不同（anchor 查询保留图不报错，但它的设置也 L3）。
+// -----------------------------------------------------------------------------
+int l_image_kathetos(lua_State* L) {
+    auto& eng = engine_of(L);
+
+ // ---- 查询形态：只给 color ----
+    if (lua_gettop(L) <= 1) {
+        double raw = 0.0;
+        lua_Integer exact = 0;
+        if (!lua_isnumber(L, 1)) {
+            lua_pushnil(L);
+            return 1;
+        }
+        raw = static_cast<double>(lua_tonumber(L, 1));
+        if (!exact_handle(raw, exact)) {
+            lua_pushnil(L);
+            return 1;
+        }
+        std::uint64_t stored = 0;
+        if (!eng.renderer().image_kathetos(static_cast<std::uint64_t>(exact),
+                                           stored)) {
+            lua_pushnil(L);
+            return 1;
+        }
+        // 【返回 0 还是 nil】C-010：查询返回存储的句柄；没有关联时存储值
+        //   就是 0。为了让“没有关联”在 Lua 里可直接判假，统一返回 nil。
+        //   （C-010 写的是“返回 kathetos_handle 或 nil”，没有关联即 nil。）
+        if (stored == 0) {
+            lua_pushnil(L);
+            return 1;
+        }
+        lua_pushnumber(L, static_cast<lua_Number>(stored));
+        return 1;
+    }
+
+ // ---- 参数多于 2 个 ⇒ L3（C-010）----
+    if (lua_gettop(L) > 2) {
+        wag::error_value e;
+        e.cls = wag::error_class::boundary_validation;
+        e.where = "image.kathetos 的参数个数";
+        e.got = std::to_string(lua_gettop(L)) + " 个参数";
+        e.want = "1（查询）、2（设置/清除）";
+        e.sentence = "image.kathetos 参数过多";
+        wag::fail_boundary(e);
+    }
+
+ // ---- 设置 / 清除形态：color 必须是精确句柄（L3）----
+ // 【为什么类型不对也是 L3】C-010 的“设置/清除是命令”：命令的参数
+ //   类型不对属于调用者数据矛盾；走 fail_boundary 才有 where/got/want，
+ //   也才能被 pcall 接住。luaL_checknumber 会变成 L2 且丢诊断字段。
+    if (!lua_isnumber(L, 1)) {
+        wag::error_value e;
+        e.cls = wag::error_class::boundary_validation;
+        e.where = "image.kathetos 的 color_handle";
+        e.got = luaL_typename(L, 1);
+        e.want = "一个精确的非负整数句柄";
+        e.sentence = "image.kathetos 的 color_handle 不是数字";
+        wag::fail_boundary(e);
+    }
+    const double color_raw = static_cast<double>(lua_tonumber(L, 1));
+    lua_Integer color_exact = 0;
+    if (!exact_handle(color_raw, color_exact)) {
+        wag::error_value e;
+        e.cls = wag::error_class::boundary_validation;
+        e.where = "image.kathetos 的 color_handle";
+        e.got = std::to_string(color_raw);
+        e.want = "一个精确的非负整数句柄（不能是小数 / NaN / Inf / 超 2^53-1）";
+        e.sentence = "image.kathetos 的 color_handle 不是精确句柄";
+        wag::fail_boundary(e);
+    }
+    const std::uint64_t color = static_cast<std::uint64_t>(color_exact);
+
+ // 【为什么第二个参数用 lua_isnil 判定清除】C-010：清除只认 nil。
+ //   0 交给 read_handle_arg 之后由 renderer 报 L3（0 不是有效图片）。
+ //   非数字 / 非 nil 直接报 L3（类型不对）。
+    std::uint64_t kath = 0;
+    if (lua_isnil(L, 2)) {
+        kath = 0; // 清除
+    } else {
+        if (!lua_isnumber(L, 2)) {
+            wag::error_value e;
+            e.cls = wag::error_class::boundary_validation;
+            e.where = "image.kathetos 的 kathetos_handle";
+            e.got = luaL_typename(L, 2);
+            e.want = "一个精确的非负整数句柄，或 nil（清除）";
+            e.sentence = "image.kathetos 的 kathetos_handle 类型不对";
+            wag::fail_boundary(e);
+        }
+        const double kath_raw = static_cast<double>(lua_tonumber(L, 2));
+        lua_Integer kath_exact = 0;
+        if (!exact_handle(kath_raw, kath_exact)) {
+            wag::error_value e;
+            e.cls = wag::error_class::boundary_validation;
+            e.where = "image.kathetos 的 kathetos_handle";
+            e.got = std::to_string(kath_raw);
+            e.want = "一个精确的非负整数句柄，或 nil（清除）";
+            e.sentence = "image.kathetos 的 kathetos_handle 不是精确句柄";
+            wag::fail_boundary(e);
+        }
+        kath = static_cast<std::uint64_t>(kath_exact);
+    }
+    eng.renderer().set_image_kathetos(color, kath);
+    return 0;
+}
+
 } // namespace
 #endif
 
@@ -5254,6 +5377,9 @@ void register_primitives(state& st, wag::engine& eng) {
      lua_setfield(L, -2, "frame_count"));
  //：锚点（设置 / 查询同一函数，按参数个数分形态）
     (lua_pushcclosure(L, (&l_image_anchor), 0), lua_setfield(L, -2, "anchor"));
+ // C-010：kathetos 关联（法线贴图 / 逐像素方向数据；设置 / 查询 / 清除）
+    (lua_pushcclosure(L, (&l_image_kathetos), 0),
+     lua_setfield(L, -2, "kathetos"));
     lua_setfield(L, -2, "image");
 
  // wag.font —— TTF 字体与字形（2026-11-18）：只给"字形供给"，不给排版

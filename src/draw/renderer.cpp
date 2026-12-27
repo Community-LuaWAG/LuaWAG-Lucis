@@ -616,6 +616,17 @@ void renderer::reset_for_reload() noexcept {
     light_frame_.clear();
     lights_.clear();
     frame_lights_.clear();
+    // C-029：遮挡者池也在代际边界上销毁；旧句柄全部失效。
+    // 【为什么和光池一起清】两者都住在渲染器里、都由旧 Lua 创建；旧 Lua
+    //   关闭后旧句柄不可能再被引用，留着只会让新脚本的 `occluders.new`
+    //   撞上“池已存在”（L3），或让旧遮挡者继续画进遮蔽图。
+    // 【池 id 重置】R21.4 的热重载代际例外同样适用于遮挡者池：池 id 表
+    //   一起清掉、下一个池从 1 重新开始；正常游戏路径仍不复用池 id。
+    // 【不派发 del / kill 回调】与容器池 clear_all 同规：旧 Lua 即将关闭，
+    //   回调没有落脚点；遮挡者池本身也没有回调。
+    occluder_pools_.clear();
+    occluder_pool_ids_.clear();
+    next_occluder_pool_id_ = 1;
 }
 
 void renderer::begin_frame(const space::transform& transform,

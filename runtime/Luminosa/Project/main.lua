@@ -480,6 +480,83 @@ local function test_d9_cross_band()
 end
 
 -- -----------------------------------------------------------------------------
+--  第六组：C-016 纹理预算（整帧去重并集；渲染帧里跑一次）
+-- -----------------------------------------------------------------------------
+--
+-- 【为什么在 MainRenderFunc 里跑】
+--   预算要经过真实光通道（commit → 光图 → 纹理绑定），并读本帧 stats；
+--   放在渲染钩子里才符合真实用法，也避免 GameInit 阶段碰 GL 渲染状态。
+-- 【为什么用两张白图各加载 33 次】
+--   每张加载是独立纹理（句柄不同、纹理名不同），这样两条带各 33 张，
+--   单带都不超过 64，只有整帧并集才是 66 —— 正好验证“按帧统计、不按带”。
+-- 【为什么用两条带】
+--   每条带一个光通道；只有跨两次 render_light_pass_ 累积，才能看出
+--   以前“每次覆盖”与现在“整帧并集”的差别。
+local function test_texture_budget()
+    local images = {}
+    local ok = true
+    for i = 0, 65 do
+        local ih = wag.image.load_from_file("budget_t" .. i,
+            ASSET_DIR .. "/white.png")
+        if ih == nil or ih == 0 then
+            ok = false
+            break
+        end
+        images[i + 1] = ih
+    end
+    check(ok == true, "C-016：加载 66 张测试贴图成功")
+
+    check(pcall(wag.light.band, { id = "budget_a", from = 2000, to = 2000 })
+          == true, "C-016：声明带 budget_a 成功")
+    check(pcall(wag.light.band, { id = "budget_b", from = 2001, to = 2001 })
+          == true, "C-016：声明带 budget_b 成功")
+
+    local lights = {}
+    for i = 1, 66 do
+        local layer = (i <= 33) and 2000 or 2001
+        local lh = wag.light.spawn {
+            kind = "point", x = 0.0, y = 0.0, radius = 20.0,
+            color = 0xFFFFFFFF, intensity = 1.0, layer = layer,
+            reach = "below", depth = 0, gobo = images[i],
+        }
+        lights[i] = lh
+    end
+    check(#lights == 66 and lights[66] ~= nil and lights[66] ~= 0,
+          "C-016：spawn 66 盏带 gobo 的光成功")
+
+    -- 只提交带 A 的 33 盏：单带 33 张，不超 64。
+    -- 【为什么分两次 submit】本帧上限 4096 不冲突；一次提交 33 也行，
+    --   但分两次更接近“先画带 A、再画带 B”的实际用法。
+    local a = {}
+    for i = 1, 33 do
+        a[i] = lights[i]
+    end
+    check(pcall(wag.light.submit, a) == true, "C-016：提交带 A 的 33 盏成功")
+    check(pcall(wag.light.commit, "budget_a") == true, "C-016：commit 带 A 成功")
+    local s1 = wag.light.stats()
+    check(s1.textures == 33, "C-016：单带 33 张纹理 ⇒ stats.textures = 33")
+
+    -- 再提交带 B 的 33 盏并 commit：整帧并集应为 66。
+    local b = {}
+    for i = 34, 66 do
+        b[#b + 1] = lights[i]
+    end
+    check(pcall(wag.light.submit, b) == true, "C-016：提交带 B 的 33 盏成功")
+    check(pcall(wag.light.commit, "budget_b") == true, "C-016：commit 带 B 成功")
+    local s2 = wag.light.stats()
+    check(s2.textures == 66,
+          string.format("C-016：两条带整帧并集 ⇒ stats.textures = 66（实得 %s）",
+                        tostring(s2.textures)))
+
+    for i = 1, 66 do
+        wag.light.kill(lights[i])
+    end
+    for i = 1, 66 do
+        wag.image.unload("budget_t" .. (i - 1))
+    end
+end
+
+-- -----------------------------------------------------------------------------
 --  第五组：C-022 light.cast（CPU 几何；GameInit 里跑一次）
 -- -----------------------------------------------------------------------------
 --
@@ -772,6 +849,26 @@ function GameInit()
         rot = 0.0, depth = 100, transmission = 0,
         image = 123456789,
     }) == false, "C-018：无效 image 句柄 ⇒ L3")
+    -- C-018 选项 A：旧 image 悬空、write 只改别的字段 ⇒ 允许（渲染时 L3）；
+    -- 显式写无效 image ⇒ 入口 L3。
+    local ok_c018_img, c018_img = pcall(wag.image.load_from_file,
+        "c018_img", ASSET_DIR .. "/white.png")
+    check(ok_c018_img == true and c018_img ~= nil and c018_img ~= 0,
+          "C-018：加载遮挡者图片成功")
+    local occ_img = wag.light.occluders.spawn("c018_pool", {
+        x = 0.0, y = 0.0, w = 40.0, h = 40.0,
+        rot = 0.0, depth = 100, transmission = 0,
+        image = c018_img,
+    })
+    check(occ_img ~= nil and occ_img ~= 0, "C-018：spawn 带 image 遮挡者成功")
+    wag.image.unload("c018_img")
+    check(pcall(wag.light.occluders.write, occ_img, { x = 20.0 }) == true,
+          "C-018：旧 image 悬空但 write 不改 image ⇒ 允许（渲染时 L3）")
+    check(pcall(wag.light.occluders.write, occ_img, { image = 123456789 }) == false,
+          "C-018：write 显式无效 image ⇒ L3")
+    wag.light.occluders.kill(occ_img)
+    check(wag.light.occluders.alive(occ_img) == false,
+          "C-018：悬空 image 遮挡者 kill 成功")
     wag.light.occluders.write(occ, { x = 10.0 })
     check(wag.light.occluders.alive(occ) == true,
           "C-018：write 部分更新成功（只改 x）")
@@ -825,6 +922,12 @@ function MainRenderFunc()
             path = ASSET_DIR .. "/shaders/composite_identity.glsl",
             blend = "AddNoAlpha",
         }
+        return
+    elseif M.frame == 4 and not M.budget_checked then
+        -- C-016：纹理预算整帧去重并集。独立一帧跑，避免与 pool_test 的
+        -- 提交集合混在一起（提交额度与 stats.lights 都被隔离）。
+        M.budget_checked = true
+        test_texture_budget()
         return
     end
 

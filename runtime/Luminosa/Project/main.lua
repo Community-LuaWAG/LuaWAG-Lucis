@@ -664,6 +664,49 @@ function GameInit()
         M.bg = bg
     end
 
+    -- C-015：有光 commit 必须有合成 shader（引擎不保留硬编码加法兜底）。
+    -- 示例恒等 + AddNoAlpha；光图乘曝光后加回场景。
+    wag.light.load_composite {
+        path = ASSET_DIR .. "/shaders/composite_identity.glsl",
+        blend = "AddNoAlpha",
+    }
+
+    -- C-015：blend 必填且必须是 8 档之一；读不到 / 参数缺 ⇒ L3。
+    check(pcall(wag.light.load_composite, {
+        path = ASSET_DIR .. "/shaders/composite_identity.glsl",
+    }) == false, "C-015：缺 blend ⇒ L3")
+    check(pcall(wag.light.load_composite, {
+        path = ASSET_DIR .. "/shaders/composite_identity.glsl",
+        blend = "Nope",
+    }) == false, "C-015：未知 blend ⇒ L3")
+    check(pcall(wag.light.load_composite, {
+        path = ASSET_DIR .. "/shaders/does_not_exist.glsl",
+        blend = "AddNoAlpha",
+    }) == false, "C-015：读不到合成 shader ⇒ L3")
+
+    -- C-015：示例（恒等 / 软膝 / Reinhard）与 8 档混合可加载。
+    check(pcall(wag.light.load_composite, {
+        path = ASSET_DIR .. "/shaders/composite_soft_knee.glsl",
+        blend = "AddNoAlpha",
+    }) == true, "C-015：软膝示例可加载")
+    check(pcall(wag.light.load_composite, {
+        path = ASSET_DIR .. "/shaders/composite_reinhard.glsl",
+        blend = "AddNoAlpha",
+    }) == true, "C-015：Reinhard 示例可加载")
+    check(pcall(wag.light.load_composite, {
+        path = ASSET_DIR .. "/shaders/composite_identity.glsl",
+        blend = "MulAlpha",
+    }) == true, "C-015：MulAlpha 档可加载")
+    check(pcall(wag.light.load_composite, {
+        path = ASSET_DIR .. "/shaders/composite_identity.glsl",
+        blend = "RevSub",
+    }) == true, "C-015：RevSub 档可加载")
+    -- 恢复后续帧使用的恒等 + AddNoAlpha。
+    wag.light.load_composite {
+        path = ASSET_DIR .. "/shaders/composite_identity.glsl",
+        blend = "AddNoAlpha",
+    }
+
     -- 让测试在 120 帧后退出，避免无限运行。
     M.started_at = os.clock()
 end
@@ -687,6 +730,30 @@ function MainRenderFunc()
         return
     elseif M.frame == 2 then
         test_d9_cross_band()
+        return
+    elseif M.frame == 3 and not M.composite_missing_checked then
+        -- C-015：有光 commit 但没有合成 shader ⇒ L3。
+        -- 这一帧只做这条断言，然后重新载入合成 shader，后续帧恢复正常。
+        M.composite_missing_checked = true
+        local live = nil
+        for i = 1, #M.handles do
+            if wag.light.alive(M.handles[i]) then
+                live = M.handles[i]
+                break
+            end
+        end
+        if live == nil then
+            live = spawn_point(0.0, 0.0, 10.0, 0)
+        end
+        wag.light.band { id = "missing_test", from = 0, to = 0 }
+        wag.light.submit { live }
+        wag.light.unload_composite()
+        check(pcall(wag.light.commit, "missing_test") == false,
+              "C-015：有光但没有合成 shader ⇒ L3")
+        wag.light.load_composite {
+            path = ASSET_DIR .. "/shaders/composite_identity.glsl",
+            blend = "AddNoAlpha",
+        }
         return
     end
 

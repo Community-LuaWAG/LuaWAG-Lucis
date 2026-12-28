@@ -4857,6 +4857,61 @@ int l_light_cast(lua_State* L) {
     return 1;
 }
 
+/// wag.light.load_composite { path = "...", blend = "..." }
+///
+/// 【语义（C-015）】载入脚本合成 shader（片元文件 + 引擎内嵌全屏顶点 shader）。
+///   blend 必填，8 档之一，不设默认；再次调用替换当前合成 shader。
+/// 【失败】缺 path / blend、blend 不认识、读不到 / 编译失败 ⇒ L3。
+int l_light_load_composite(lua_State* L) {
+    if (!lua_istable(L, 1)) {
+        light_raise_not_table(L, 1, "light.load_composite 的参数");
+    }
+    lua_getfield(L, 1, "path");
+    if (!lua_isstring(L, -1)) {
+        const char* got = luaL_typename(L, -1);
+        lua_pop(L, 1);
+        light_raise("light.load_composite 的 path", got, "一个路径字符串",
+                    "light.load_composite 的 path 不是字符串");
+    }
+    const char* path = lua_tostring(L, -1);
+    lua_getfield(L, 1, "blend");
+    if (!lua_isstring(L, -1)) {
+        const char* got = luaL_typename(L, -1);
+        lua_pop(L, 2);
+        light_raise("light.load_composite 的 blend", got,
+                    "Normal / Add / AddNoAlpha / Sub / SubNoAlpha / RevSub / "
+                    "MulAlpha / MulColor",
+                    "light.load_composite 的 blend 不是字符串");
+    }
+    const char* blend_name = lua_tostring(L, -1);
+    wag::draw::blend_state blend = wag::draw::blend_state::normal;
+    if (!wag::draw::parse_blend_state(blend_name, blend)) {
+        char got[64];
+        std::snprintf(got, sizeof(got), "%s", blend_name);
+        lua_pop(L, 2);
+        light_raise("light.load_composite 的 blend", got,
+                    "Normal / Add / AddNoAlpha / Sub / SubNoAlpha / RevSub / "
+                    "MulAlpha / MulColor",
+                    "light.load_composite 的 blend 不认识");
+    }
+    std::string path_str(path);
+    lua_pop(L, 2);
+    std::string err;
+    if (!engine_of(L).renderer().light_load_composite(path_str, blend, err)) {
+        light_raise("light.load_composite", err,
+                    "一个可读且能编译的合成片元着色器",
+                    "合成 shader 加载失败");
+    }
+    return 0;
+}
+
+/// wag.light.unload_composite()
+int l_light_unload_composite(lua_State* L) {
+    (void)L;
+    engine_of(L).renderer().light_unload_composite();
+    return 0;
+}
+
 /// wag.light.load_shader(dir)
 int l_light_load_shader(lua_State* L) {
     if (!lua_isstring(L, 1)) {
@@ -5441,6 +5496,8 @@ void register_primitives(state& st, wag::engine& eng) {
     // C-022：CPU 几何遮挡查询；返回 { blocked, hit_x, hit_y, transmission, depth }。
     (lua_pushcclosure(L, (&l_light_cast), 0), lua_setfield(L, -2, "cast"));
     (lua_pushcclosure(L, (&l_light_load_shader), 0), lua_setfield(L, -2, "load_shader"));
+    (lua_pushcclosure(L, (&l_light_load_composite), 0), lua_setfield(L, -2, "load_composite"));
+    (lua_pushcclosure(L, (&l_light_unload_composite), 0), lua_setfield(L, -2, "unload_composite"));
     (lua_pushcclosure(L, (&l_light_band), 0), lua_setfield(L, -2, "band"));
     (lua_pushcclosure(L, (&l_light_commit), 0), lua_setfield(L, -2, "commit"));
     (lua_pushcclosure(L, (&l_light_stats), 0), lua_setfield(L, -2, "stats"));

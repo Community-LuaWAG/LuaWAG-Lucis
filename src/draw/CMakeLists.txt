@@ -29,6 +29,7 @@ add_library(wag_draw STATIC
     light/occluders.cpp
     light/bands.cpp
     light/pass.cpp
+    light/composite.cpp
     light/readback.cpp
     renderer.hpp)
 

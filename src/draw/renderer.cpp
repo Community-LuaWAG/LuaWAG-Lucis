@@ -556,6 +556,14 @@ void apply_blend_state_(blend_state s) noexcept {
 } // namespace
 #endif // WAG_HAVE_SDL3
 
+void apply_blend_state(blend_state s) noexcept {
+#if defined(WAG_HAVE_SDL3)
+    apply_blend_state_(s);
+#else
+    (void)s;
+#endif
+}
+
 renderer::~renderer() {
  // 【析构不销毁上下文】
  // 上下文的所有权虽然在本对象，但它的销毁必须发生在**窗口销毁之前**，
@@ -627,6 +635,8 @@ void renderer::reset_for_reload() noexcept {
     occluder_pools_.clear();
     occluder_pool_ids_.clear();
     next_occluder_pool_id_ = 1;
+    // C-015：脚本热重载清掉合成 shader；重载后需要重新载入。
+    light_destroy_composite_gl_();
 }
 
 void renderer::begin_frame(const space::transform& transform,

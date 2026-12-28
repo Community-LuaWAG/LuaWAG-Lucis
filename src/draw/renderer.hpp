@@ -239,6 +239,10 @@ const char* blend_state_name(blend_state s) noexcept;
 /// @return false = 不认识这个名字（调用方应当报错并列出 8 个合法名字）
 [[nodiscard]] bool parse_blend_state(const char* name, blend_state& out) noexcept;
 
+/// C-015：把一档混合状态真正设进 GL（合成 pass 用）。
+/// 【唯一来源】内部 apply_blend_state_ 的公开包装，避免在 composite.cpp 再抄一份表。
+void apply_blend_state(blend_state s) noexcept;
+
 // =============================================================================
 // 纹理 alpha 类型（渲染与着色器-2026）
 //
@@ -735,6 +739,22 @@ public:
 
  /// 载入光 shader（目录；读 light.vs / light.fs）。失败 ⇒ 返回 false + err。
     [[nodiscard]] bool light_load_shader(const std::string& dir, std::string& err);
+
+    /// C-015：载入脚本合成 shader（片元文件 + 内嵌全屏顶点 shader）。
+    ///
+    /// 【blend】必填，8 档之一；不设默认。
+    /// 【替换】再次调用替换当前合成 shader；失败时保留旧的。
+    /// 【失败】读不到 / 编译链接失败 ⇒ false + err（Lua 层翻成 L3）。
+    [[nodiscard]] bool light_load_composite(const std::string& path,
+                                            blend_state blend, std::string& err);
+
+    /// C-015：卸载合成 shader；之后下一次有光 commit ⇒ L3。
+    void light_unload_composite() noexcept;
+
+    /// C-015：当前是否已加载合成 shader。
+    [[nodiscard]] bool light_composite_loaded() const noexcept {
+        return light_composite_loaded_;
+    }
 
  /// 遮挡者池：建池（同名 ⇒ false）。
     [[nodiscard]] bool light_occluders_new(const std::string& name);
@@ -1528,6 +1548,19 @@ private:
     std::string light_shader_dir_;
     bool light_prog_dirty_ = true;
 
+    /// C-015：脚本合成 shader 的 GPU 状态与脚本选择的混合档位。
+    gl_api::uint_t light_composite_prog_ = 0;
+    gl_api::uint_t light_composite_vao_ = 0;
+    gl_api::uint_t light_composite_vbo_ = 0;
+    gl_api::int_t light_composite_u_light_ = -1;
+    gl_api::int_t light_composite_u_light_size_ = -1;
+    gl_api::int_t light_composite_u_light_uv_ = -1;
+    gl_api::int_t light_composite_u_exposure_ = -1;
+    gl_api::int_t light_composite_u_resolution_ = -1;
+    gl_api::int_t light_composite_u_box_ = -1;
+    blend_state light_composite_blend_ = blend_state::normal;
+    bool light_composite_loaded_ = false;
+
  // 帧内光照计数（；begin_frame 清零，take 取走）
     std::uint32_t frame_commits_ = 0;
     std::uint64_t frame_fill_px_ = 0;
@@ -1843,6 +1876,13 @@ private:
 
  /// 光通道：遮蔽图 → 光图 → 加法合成（每帧，end_frame 调用）
     void render_light_pass_();
+
+    /// C-015：合成 pass（光图 → 场景，脚本合成 shader + 脚本选择的混合档）。
+    /// 【时机】每次有光的光通道末尾；没有合成 shader ⇒ L3（fail_boundary）。
+    void render_light_composite_();
+
+    /// C-015：销毁合成 shader 的 GPU 资源（热重载 / 卸载用）。
+    void light_destroy_composite_gl_() noexcept;
 
  /// C-003/C-004：把本帧提交集合解析成当前存活的 light 列表。
  /// 句柄失效（已 kill）的条目被跳过；未提交的池中光不参与。

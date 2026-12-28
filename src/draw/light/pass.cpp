@@ -400,77 +400,8 @@ void renderer::render_light_pass_() {
     gl_api::bind_vertex_array(0);
     unbind_render_target_();
 
-    // ---- 合成：光图加色叠回场景 ----
-    if (!g_light.comp_ready) {
-        const char* cvs = R"(#version 330 core
-layout(location = 0) in vec2 a_corner;
-out vec2 v_uv;
-void main() {
-    v_uv = a_corner;
-    gl_Position = vec4(a_corner * 2.0 - 1.0, 0.0, 1.0);
-}
-)";
-        const char* cfs = R"(#version 330 core
-in vec2 v_uv;
-uniform sampler2D u_light;
-uniform vec4 u_box;
-uniform float u_exposure;
-out vec4 frag;
-void main() {
-    vec2 uv = (gl_FragCoord.xy - u_box.xy) / max(u_box.zw, vec2(1.0));
-    frag = vec4(texture(u_light, uv).rgb * u_exposure, 1.0);
-}
-)";
-        const gl_api::uint_t vs = light_compile_stage(gl_api::vertex_shader, cvs, "合成顶点");
-        const gl_api::uint_t fs = light_compile_stage(gl_api::fragment_shader, cfs, "合成片元");
-        g_light.comp_prog = light_link_stage(vs, fs);
-        gl_api::delete_shader(vs);
-        gl_api::delete_shader(fs);
-        gl_api::gen_vertex_arrays(1, &g_light.comp_vao);
-        gl_api::gen_buffers(1, &g_light.comp_vbo);
-        gl_api::bind_vertex_array(g_light.comp_vao);
-        gl_api::bind_buffer(gl_api::array_buffer, g_light.comp_vbo);
-        const float quad[8] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
-        gl_api::buffer_data(gl_api::array_buffer,
-                            static_cast<gl_api::sizeiptr_t>(sizeof(quad)), quad,
-                            gl_api::stream_draw);
-        gl_api::vertex_attrib_pointer(0, 2, GL_FLOAT, 0, 2 * sizeof(float), nullptr);
-        gl_api::enable_vertex_attrib_array(0);
-        gl_api::bind_vertex_array(0);
-        g_light.comp_u_light = gl_api::get_uniform_location(g_light.comp_prog, "u_light");
-        g_light.comp_u_box = gl_api::get_uniform_location(g_light.comp_prog, "u_box");
-        g_light.comp_u_exposure = gl_api::get_uniform_location(g_light.comp_prog, "u_exposure");
-        g_light.comp_ready = true;
-    }
-
-    const auto composite_start = std::chrono::steady_clock::now();
-    glViewport(0, 0, static_cast<int>(frame_pixel_[0]),
-               static_cast<int>(frame_pixel_[1]));
-    glDisable(GL_SCISSOR_TEST);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_ONE, GL_ONE);
-    gl_api::use_program(g_light.comp_prog);
-    gl_api::bind_vertex_array(g_light.comp_vao);
-    gl_api::active_texture(0x84C0);
-    gl_api::bind_texture(GL_TEXTURE_2D, light_map_.tex);
-    if (g_light.comp_u_light >= 0) {
-        gl_api::uniform_1i(g_light.comp_u_light, 0);
-    }
-    if (g_light.comp_u_box >= 0) {
-        gl_api::uniform_4f(g_light.comp_u_box, frame_box_[0], frame_box_[1],
-                           frame_box_[2], frame_box_[3]);
-    }
-    if (g_light.comp_u_exposure >= 0) {
-        gl_api::uniform_1f(g_light.comp_u_exposure, exposure_);
-    }
-    gl_api::draw_arrays(GL_TRIANGLE_STRIP, 0, 4);
-    gl_api::bind_vertex_array(0);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glViewport(static_cast<int>(frame_box_[0]), static_cast<int>(frame_box_[1]),
-               static_cast<int>(frame_box_[2]), static_cast<int>(frame_box_[3]));
-    glEnable(GL_SCISSOR_TEST);
-    frame_light_composite_ms_ += std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - composite_start).count();
+    // C-015：合成已移到 composite.cpp（脚本 shader + 脚本选混合档；缺 shader ⇒ L3）。
+    render_light_composite_();
     lights_.clear();
 }
 
@@ -488,6 +419,12 @@ void renderer::debug_light_selftest_() {
     std::string err;
     if (!light_load_shader("Luminosa/Project/shaders", err)) {
         fail_internal("光自检：加载 shader 失败（" + err + "）");
+    }
+    // C-015：自检也会走光通道末尾的合成；必须给合成 shader（示例恒等）。
+    if (!light_load_composite(
+            "Luminosa/Project/shaders/composite_identity.glsl",
+            blend_state::add_no_alpha, err)) {
+        fail_internal("光自检：加载合成 shader 失败（" + err + "）");
     }
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, static_cast<int>(frame_pixel_[0]),

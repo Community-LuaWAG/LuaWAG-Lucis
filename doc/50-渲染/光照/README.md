@@ -191,6 +191,7 @@ wag.light.spawn {
 - 光图固定 **960×540**；它覆盖的世界矩形由 `light space` 决定，两者解耦；
 - `katakoruphos` 法线缓冲固定 **960×540** RGBA8，与光图同矩形、同半分辨率，但分两张纹理；
 - 填充像素会统计到 `fill_ratio`；填充超过 32× 光图像素会记 L2；
+- 光贴图（gobo + 遮挡者图片，整帧去重并集，只计进入光通道的）超过 64 记 L2 一次；统计字段 `stats.textures`；
 - `light.read` 每帧最多 64 次读回调用，超过记 L2；`light.cast` 每帧最多 256 次调用，超过记 L2；
 - 有光 commit 必须已加载合成 shader，否则 L3；合成 shader 曝光只乘一次；
 - 场景自定义 shader 的 `u_light` 固定绑纹理单元 2；合成 shader 的 `u_light` 固定绑纹理单元 0；

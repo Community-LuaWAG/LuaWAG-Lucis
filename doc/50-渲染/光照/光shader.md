@@ -38,11 +38,13 @@ light.fs
 
 | 单元 | uniform | 含义 |
 |---|---|---|
-| 0 | `u_mask` | 遮蔽图（R=覆盖度、B=透射率） |
+| 0 | `u_mask` | 遮蔽图（R=覆盖度、B=透射率、A=保留） |
 | 1 | `u_band_mask` | 本带掩码（self_only） |
 | 2 | `u_gobo` | 每灯 gobo 贴图（C-016；无 gobo 绑 1×1 白纹理） |
 | 3 | `u_katakoruphos` | 法线缓冲（C-008b/C-012） |
 | 4 | `u_mask_color` | 遮挡者颜色 mask（C-018；RGB=颜色、A=覆盖度） |
+
+`u_mask` 的 A 通道按契约保留（清 0 后不再写）；光 shader 只用 R（覆盖度）与 B（透射率）。
 
 实例属性：
 

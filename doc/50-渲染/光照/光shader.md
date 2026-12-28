@@ -30,6 +30,35 @@ light.fs
 光 shader 的实例属性由引擎按每盏光传入（位置、尺寸、颜色、强度、角度、软边、衰减、`reach`），
 片元 shader 还能采样遮蔽图（`u_mask`）、本带掩码（`u_band_mask`）和光空间矩形（`u_light_space`）。
 
+### light shader v2 接口（C-016–C-019）
+
+旧 v1 shader 仍可加载；未声明的 uniform / 属性忽略（引擎不做编译期版本检查）。
+
+纹理单元：
+
+| 单元 | uniform | 含义 |
+|---|---|---|
+| 0 | `u_mask` | 遮蔽图（R=覆盖度、B=透射率） |
+| 1 | `u_band_mask` | 本带掩码（self_only） |
+| 2 | `u_gobo` | 每灯 gobo 贴图（C-016；无 gobo 绑 1×1 白纹理） |
+| 3 | `u_katakoruphos` | 法线缓冲（C-008b/C-012） |
+| 4 | `u_mask_color` | 遮挡者颜色 mask（C-018；RGB=颜色、A=覆盖度） |
+
+实例属性：
+
+| 位置 | 名字 | 含义 |
+|---|---|---|
+| 0–7 | （同 v1） | `a_corner` / `a_center` / `a_size` / `a_color` / `a_intensity` / `a_angle_spread` / `a_soft_falloff` / `a_shape` |
+| 8 | `a_params0` | 每灯 `params[0..3]`（C-017） |
+| 9 | `a_params1` | 每灯 `params[4..7]`（C-017） |
+
+gobo 采样 UV 是光的四边形角 `a_corner`（0..1）；引擎按 gobo 纹理分批（同纹理同批），
+无 gobo 的灯用 1×1 白纹理（采样得到 1）。`u_gobo` 与 `u_mask_color` 在旧 v1 shader 里
+不声明就是 `-1`，引擎跳过设置，行为不变。
+
+`u_mask_color` 与遮蔽图分开存：`transmission` 仍在遮蔽图的 B，颜色在独立 color mask；
+引擎不做颜色乘法，由光 shader 决定怎么乘进光。
+
 法线缓冲（`u_katakoruphos`，unit 3）及其 `u_katakoruphos_size` / `u_katakoruphos_uv`
 已由引擎写入并绑定；当前 v1 光 shader 还没有采样它，等 light shader v2 才读取。
 法线缓冲本身怎么生成见 [法线与法线缓冲](法线与法线缓冲.md)。

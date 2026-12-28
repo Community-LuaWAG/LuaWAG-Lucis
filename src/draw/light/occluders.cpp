@@ -352,8 +352,18 @@ void main() {
 
         if (!list.empty()) {
             glEnable(GL_BLEND);
-            gl_api::blend_func_separate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
-                                        GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            // C-018：pass 0（遮蔽图）的 A 通道按契约“保留”（清 0 后不再写）：
+            //   RGB 仍用源 alpha=cov 做 alpha-over；A 用 GL_ZERO/GL_ONE 保持 0。
+            // pass 1（颜色 mask）的 A 累积覆盖度（GL_ONE/GL_ONE_MINUS_SRC_ALPHA）。
+            if (pass == 0) {
+                gl_api::blend_func_separate(GL_SRC_ALPHA,
+                                            GL_ONE_MINUS_SRC_ALPHA, GL_ZERO,
+                                            GL_ONE);
+            } else {
+                gl_api::blend_func_separate(GL_SRC_ALPHA,
+                                            GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
+                                            GL_ONE_MINUS_SRC_ALPHA);
+            }
             gl_api::blend_equation_separate(gl_api::func_add,
                                             gl_api::func_add);
             gl_api::use_program(g_occ.prog);
@@ -463,10 +473,10 @@ void renderer::debug_mask_selftest_() {
         " b=" + std::to_string(static_cast<int>(px[2])) +
         " a=" + std::to_string(static_cast<int>(px[3])) +
         " size=" + std::to_string(occluder_mask_.w) + "x" + std::to_string(occluder_mask_.h)));
-    const bool ok = (px[0] > 250 && px[2] < 5);
+    const bool ok = (px[0] > 250 && px[2] < 5 && px[3] == 0);
     log::record("mask", log::format("自检",
-                            ok ? "PASS：近遮挡者覆盖远遮挡者"
-                               : "FAIL：近遮挡者没有赢"));
+                            ok ? "PASS：近遮挡者覆盖远遮挡者；mask A 保持保留值 0"
+                               : "FAIL：近遮挡者没有赢或 mask A 被写"));
     occluder_pools_.erase(pool);
     occluder_pool_ids_.erase(pool);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);

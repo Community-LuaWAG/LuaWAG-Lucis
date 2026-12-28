@@ -58,6 +58,58 @@ void renderer::set_render_space(const space::rect& r) noexcept {
     }
 }
 
+// C-013：light space 与逻辑 render 不一致时的 L1。
+//
+// 【为什么是 L1 而不是 L2/L3】
+//   两者不同是合法用法（局部光照、大范围光照、低分辨率光照）；契约只要求
+//   提示，不降级、不中断。L1 是“记一条、继续跑”。
+//
+// 【为什么不自动跟随】
+//   set_space 的语义是“显式设置后不自动跟随 render”。若这里悄悄把
+//   light_space_ 改成 render_space_，作者显式设置的值会被每帧覆盖，
+//   局部光照会直接失效。⇒ 只提示，不改行为。
+//
+// 【为什么每帧检查而不是在 set_space 里检查】
+//   render 可能在 set_space 之后才改（set_viewport / 窗口变化）；只有渲染
+//   开始时才知道“本帧两者是否一致”。⇒ 检测放在 begin_frame（每帧一次）。
+//
+// 【去重】
+//   light_space_mismatch_ 记住“当前这组不一致已经提示过”。两者一致时清掉，
+//   于是再次不一致可以再记；同一组不一致不会每帧刷屏。
+void renderer::check_light_space_mismatch_() {
+    // 显式按字段比较：space::rect 没有 operator==，且四个字段各有语义
+    // （l/b 是左下角，w/h 是尺寸），不能只比其中两个。
+    const bool same = light_space_.l == render_space_.l &&
+                      light_space_.b == render_space_.b &&
+                      light_space_.w == render_space_.w &&
+                      light_space_.h == render_space_.h;
+    if (same) {
+        // 两者重新一致：解除去重，下一组不一致还能再记一条。
+        light_space_mismatch_ = false;
+        return;
+    }
+    if (light_space_mismatch_) {
+        // 同一组不一致：已经记过，不重复。
+        return;
+    }
+    light_space_mismatch_ = true;
+
+    // 内容至少包含两个矩形，并说明 self_only 可能不正确、如何恢复一致。
+    // 【为什么把 self_only 写进提示】band mask 永远生成在 render 空间
+    //   （见 set_render_space 的注释）；两者不一致时 self_only 的带掩码
+    //   会采样错位置。契约要求这条 L1 不替代原有文档限制，只做提示。
+    auto rect_text = [](const space::rect& r) {
+        return "l=" + std::to_string(r.l) + " b=" + std::to_string(r.b) +
+               " w=" + std::to_string(r.w) + " h=" + std::to_string(r.h);
+    };
+    log::record("light",
+                log::format("光照空间与逻辑 render 不一致",
+                            "light_space={" + rect_text(light_space_) +
+                                "} render={" + rect_text(render_space_) +
+                                "}；self_only 可能不正确；需要一致时显式 "
+                                "light.set_space 或 set_viewport"));
+}
+
 // =============================================================================
 // 光通道（灾后恢复版；目标/遮挡者/带已拆到同目录）
 // =============================================================================

@@ -1467,6 +1467,11 @@ private:
     bool light_space_explicit_ = false;
     bool light_space_initialized_ = false;
 
+    /// C-013：当前这组 light_space / render 不一致是否已经记过 L1。
+    /// 【为什么存一个 bool 而不是比较帧号】契约要求“同一组不一致只记一次”，
+    ///   直到两者重新一致再不一致才可再记；bool 正好表达“本段不一致已提示”。
+    bool light_space_mismatch_ = false;
+
     /// 当前 render 空间；band mask 采样必须用它，而不是 light_space。
     space::rect render_space_{-960.0, -540.0, 1920.0, 1080.0};
 
@@ -1766,6 +1771,11 @@ private:
     void ensure_present_resources_();
  /// 灯光填充率：**唯一来源**（警告、快照、Lua stats 共用同一分母）
     [[nodiscard]] double light_fill_ratio_() const noexcept;
+
+    /// C-013：渲染开始时检查 light_space 与 render 是否一致；不一致记一次 L1。
+    /// 【时机】每帧一次（begin_frame），不是 set_space 调用时 —— render 可能后改。
+    /// 【不改行为】只提示，不自动跟随，不降级。
+    void check_light_space_mismatch_();
  /// 渲染目标：销毁（幂等）
     void destroy_render_target_(render_target& t);
  /// 渲染目标：绑定为当前绘制目标（保存并改写 viewport/scissor）

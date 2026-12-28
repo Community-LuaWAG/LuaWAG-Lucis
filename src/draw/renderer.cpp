@@ -652,6 +652,13 @@ void renderer::begin_frame(const space::transform& transform,
     new_over_commits_ = false;
     band_mask_active_ = false;
 
+ // C-013：每帧渲染开始时检查 light space 与逻辑 render 是否一致。
+ // 【位置】在 begin_frame 里、紧挨着帧状态清零 —— 这是“渲染开始”的唯一
+ //   落点（set_render_space 已在本函数之前由帧管线调用）。不是 set_space
+ //   调用时检查，因为 render 可能在之后才改。
+ // 【不改行为】只记一条 L1；不自动跟随、不降级、不中断。
+    check_light_space_mismatch_();
+
  // 【display_scale_ 只作诊断】渲染几何一次都不读它（见文件头部第 91 行那段）。
  // 它报的是 Windows 的 UI 缩放 —— 用它做任何换算都是错的。
     display_scale_ = geom.display_scale;

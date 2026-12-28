@@ -29,4 +29,6 @@ light.fs
 光 shader 的实例属性由引擎按每盏光传入（位置、尺寸、颜色、强度、角度、软边、衰减、`reach`），
 片元 shader 还能采样遮蔽图（`u_mask`）、本带掩码（`u_band_mask`）和光空间矩形（`u_light_space`）。
 
-> 法线缓冲（`u_katakoruphos`）等后续字段尚未实现，见契约与差距清单。
+法线缓冲（`u_katakoruphos`，unit 3）及其 `u_katakoruphos_size` / `u_katakoruphos_uv`
+已由引擎写入并绑定；当前 v1 光 shader 还没有采样它，等 light shader v2 才读取。
+法线缓冲本身怎么生成见 [法线与法线缓冲](法线与法线缓冲.md)。

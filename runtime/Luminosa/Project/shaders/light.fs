@@ -3,6 +3,7 @@
 uniform sampler2D u_mask;
 uniform sampler2D u_band_mask;
 uniform sampler2D u_gobo;
+uniform sampler2D u_katakoruphos;
 uniform sampler2D u_mask_color;
 uniform vec2 u_mask_size;
 uniform vec4 u_light_space;
@@ -49,6 +50,19 @@ void main() {
     vec3 col = v_color.rgb * v_intensity * fall * att;
     col *= texture(u_gobo, v_corner).rgb;
     col *= texture(u_mask_color, luv).rgb;
+
+    // C-012/C-019: normal buffer (unit 3, same rect as light map).
+    // A=0 => no normal data, keep the formula without a normal term.
+    // A=1 => decode n = rgb*2-1 and apply N·L with the light direction.
+    vec4 nbuf = texture(u_katakoruphos, luv);
+    if (nbuf.a > 0.5) {
+        vec3 n = nbuf.rgb * 2.0 - 1.0;
+        // 2D: light direction toward the light; keep z strong so the default
+        // normal (0,0,1) stays close to neutral instead of darkening the scene.
+        vec2 ld = normalize(v_center - v_world + vec2(0.0001));
+        vec3 L = normalize(vec3(ld * 0.25, 1.0));
+        col *= max(dot(n, L), 0.0);
+    }
 
     frag = vec4(col, 1.0);
 }

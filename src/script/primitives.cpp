@@ -5011,8 +5011,10 @@ int l_light_stats(lua_State* L) {
     lua_setfield(L, -2, "commits");
     lua_pushnumber(L, static_cast<lua_Number>(r.light_fill_ratio_now()));
     lua_setfield(L, -2, "fill_ratio");
-    // C-016/C-018：本帧光贴图数（gobo + 遮挡者图片，去重）。
-    lua_pushinteger(L, static_cast<lua_Integer>(r.last_light_stats().textures));
+    // C-016/C-018：本帧光贴图数（gobo + 遮挡者图片，整帧去重并集）。
+    // 【为什么取当前值】stats() 在渲染钩子里调用；last_light_stats 是帧末
+    //   快照（上一帧的值）。textures 与其他 stats 字段一样取当前帧。
+    lua_pushinteger(L, static_cast<lua_Integer>(r.light_frame_textures()));
     lua_setfield(L, -2, "textures");
     // C-005：池占用与峰值另报。
     lua_pushinteger(L, static_cast<lua_Integer>(r.light_pool().alive_count()));

@@ -828,6 +828,12 @@ public:
     [[nodiscard]] double light_fill_ratio_now() const noexcept {
         return light_fill_ratio_();
     }
+    /// C-016：本帧光贴图数（gobo + 遮挡者图片，整帧去重并集）。
+    /// 【为什么用当前值】stats() 在渲染钩子里调用；last_light_stats 是帧末
+    ///   快照（上一帧的值）。textures 与其他 stats 字段一样取当前帧。
+    [[nodiscard]] std::uint32_t light_frame_textures() const noexcept {
+        return frame_light_textures_;
+    }
 
 
  /// 句柄是否仍有效（活动、代数匹配、program 非 0）。
@@ -1590,6 +1596,9 @@ private:
     bool new_over_fill_ = false;
     bool new_over_commits_ = false;
     // C-016/C-018：本帧光贴图（gobo + 遮挡者图片，去重）计数与 >64 标记。
+    // frame_light_texture_ids_ 是整帧去重并集；begin_frame 清零，每次光通道
+    // 追加本带实际用到的纹理后再去重统计（多带时不能只看最后一条带）。
+    std::vector<gl_api::uint_t> frame_light_texture_ids_;
     std::uint32_t frame_light_textures_ = 0;
     bool warned_textures_ = false;
     bool new_over_textures_ = false;

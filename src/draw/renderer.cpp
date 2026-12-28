@@ -662,6 +662,7 @@ void renderer::begin_frame(const space::transform& transform,
     new_over_commits_ = false;
     new_over_textures_ = false;
     frame_light_textures_ = 0;
+    frame_light_texture_ids_.clear();
     band_mask_active_ = false;
 
  // C-021：读回次数与“本帧已提示超限”按帧清零。

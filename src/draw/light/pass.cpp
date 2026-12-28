@@ -395,12 +395,13 @@ void renderer::render_light_pass_() {
     // 【为什么分批】实例属性里没有纹理槽；同一 draw call 只能绑一张 u_gobo。
     // 契约要求“按 gobo 纹理分批；同纹理同批”。
     // 【预算】本帧 gobo 纹理 + 遮挡者图片纹理合并计数；>64 ⇒ L2 一次。
+    // 【整帧并集】frame_light_texture_ids_ 跨多次光通道（多带）累积；
+    //   每次只追加本带实际进入光通道的纹理，去重后统计整帧数量。
     struct gobo_batch {
         gl_api::uint_t tex = 0;
         std::vector<std::size_t> indices;
     };
     std::vector<gobo_batch> batches;
-    std::vector<gl_api::uint_t> frame_textures;
     for (std::size_t i = 0; i < lights_.size(); ++i) {
         const light::light& l = lights_[i];
         gl_api::uint_t tex = white_texture_;
@@ -419,7 +420,7 @@ void renderer::render_light_pass_() {
                 fail_boundary(e);
             }
             tex = t;
-            frame_textures.push_back(t);
+            frame_light_texture_ids_.push_back(t);
         }
         bool found = false;
         for (gobo_batch& b : batches) {
@@ -438,8 +439,10 @@ void renderer::render_light_pass_() {
     }
     // C-016：纹理预算合并（gobo + 遮挡者图片纹理）。遮挡者图片在 C-018
     // 进入遮蔽图，也计入同一份预算；按纹理去重。
+    // 【只计进入光通道的】本函数就是光通道：gobo 是本带实际渲染的光，
+    //   遮挡者图片是本次遮蔽图实际采样的 image。没有光通道时不会执行到这里。
     for (const auto& kv : occluder_pools_) {
-        kv.second.for_each_live([&frame_textures, this](const light::occluder& o) {
+        kv.second.for_each_live([this](const light::occluder& o) {
             if (o.image == 0) {
                 return;
             }
@@ -447,17 +450,19 @@ void renderer::render_light_pass_() {
             double pw = 0.0;
             double ph = 0.0;
             if (image_texture_(o.image, t, pw, ph)) {
-                frame_textures.push_back(t);
+                frame_light_texture_ids_.push_back(t);
             }
         });
     }
     {
-        std::sort(frame_textures.begin(), frame_textures.end());
-        frame_textures.erase(std::unique(frame_textures.begin(),
-                                         frame_textures.end()),
-                             frame_textures.end());
-        const std::size_t ntex = frame_textures.size();
+        std::vector<gl_api::uint_t> unique = frame_light_texture_ids_;
+        std::sort(unique.begin(), unique.end());
+        unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+        const std::size_t ntex = unique.size();
         frame_light_textures_ = static_cast<std::uint32_t>(ntex);
+        // C-016：>64 ⇒ L2 一次。口径与 warned_fill_ / warned_commits_ 一致：
+        //   进程内第一次跨线记一条（跨帧粘性），不每帧重复刷屏。
+        //   new_over_textures_ 仍按帧清零，供 stats.over_textures 报“本帧跨线”。
         if (ntex > 64 && !warned_textures_) {
             warned_textures_ = true;
             new_over_textures_ = true;
@@ -985,6 +990,9 @@ void renderer::debug_light_visual_selftest_() {
     unload_image("normal_z");
     unload_image("white");
     clear_katakoruphos_();
+    // 自检的纹理不属于正式帧：清掉本帧纹理并集，避免污染 stats.textures。
+    frame_light_texture_ids_.clear();
+    frame_light_textures_ = 0;
 }
 } // namespace wag::draw
 

@@ -657,6 +657,9 @@ void renderer::begin_frame(const space::transform& transform,
  //   下一帧重新计数、重新允许一次 L2。
     frame_light_reads_ = 0;
     warned_light_reads_ = false;
+ // C-022：遮挡查询的次数与“本帧已提示超限”按帧清零（256/帧）。
+    frame_light_casts_ = 0;
+    warned_light_casts_ = false;
 
  // C-013：每帧渲染开始时检查 light space 与逻辑 render 是否一致。
  // 【位置】在 begin_frame 里、紧挨着帧状态清零 —— 这是“渲染开始”的唯一

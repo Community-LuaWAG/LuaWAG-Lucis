@@ -22,6 +22,8 @@ add_library(wag_light STATIC
     light_pool.cpp
     light_frame.hpp
     light_frame.cpp
+    light_query.hpp
+    light_query.cpp
     occluder_pool.hpp)
 
 target_include_directories(wag_light PUBLIC ${CMAKE_SOURCE_DIR}/src)

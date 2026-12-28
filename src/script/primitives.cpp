@@ -4758,6 +4758,105 @@ int l_light_read_value(lua_State* L) {
     return 1;
 }
 
+/// 读 light.cast 的一个点字段（from / to）。
+///
+/// 【为什么单独抽出来】from 与 to 的校验完全相同；错误信息要能指出
+///   是哪个点、哪个分量，而不是笼统的“参数非法”。
+/// 【栈】进入时 arg 1 是参数表；函数自己 getfield / pop，返回时栈平衡。
+/// 【失败】缺字段 / 不是表 / 非数字 / 非有限 ⇒ L3。
+void l_light_read_cast_point(lua_State* L, const char* field, const char* where,
+                             float& ox, float& oy) {
+    lua_getfield(L, 1, field);
+    if (!lua_istable(L, -1)) {
+        const char* got = luaL_typename(L, -1);
+        lua_pop(L, 1);
+        light_raise(where, got, "一个 { x = 数字, y = 数字 } 表",
+                    "light.cast 的点字段不是表");
+    }
+    const char* names[2] = {"x", "y"};
+    float* outs[2] = {&ox, &oy};
+    for (int i = 0; i < 2; ++i) {
+        lua_getfield(L, -1, names[i]);
+        if (!lua_isnumber(L, -1)) {
+            const char* got = luaL_typename(L, -1);
+            lua_pop(L, 2);  // 分量 + 点表
+            light_raise(where, got, "x / y 为有限数字",
+                        "light.cast 的点分量不是数字");
+        }
+        const double v = static_cast<double>(lua_tonumber(L, -1));
+        lua_pop(L, 1);
+        if (!std::isfinite(v) || !std::isfinite(static_cast<float>(v))) {
+            lua_pop(L, 1);  // 点表
+            light_raise(where, "NaN/Inf/超出 float", "x / y 为有限数字",
+                        "light.cast 的点分量必须有限");
+        }
+        *outs[i] = static_cast<float>(v);
+    }
+    lua_pop(L, 1);  // 点表
+}
+
+/// wag.light.cast { from = {x, y}, to = {x, y}, depth = n } -> 命中表
+///
+/// 【语义（C-022）】CPU 几何查询：线段 from→to 是否被遮挡者池的矩形挡住；
+///   不读遮蔽图 / 光图、不碰 GL；结果与分辨率无关。
+/// 【返回】{ blocked, hit_x, hit_y, transmission, depth }；无命中时
+///   blocked=false，其余字段为 0。transmission 是命中遮挡者的原值，
+///   不是衰减后的光。
+/// 【参数】from / to / depth 都必填：契约的 API 把三者列在参数表里，
+///   未标“可选”。depth 为 0..255；from/to 的 x/y 必须是有限数字。
+///   任何一项不合法 ⇒ L3。
+/// 【池不存在】一个遮挡者池都没建过 ⇒ L3（契约的失败条件）；有池但
+///   池空 ⇒ 无命中，不是错误。
+int l_light_cast(lua_State* L) {
+    if (!lua_istable(L, 1)) {
+        light_raise_not_table(L, 1, "light.cast 的参数");
+    }
+    float fx = 0.0f, fy = 0.0f, tx = 0.0f, ty = 0.0f;
+    l_light_read_cast_point(L, "from", "light.cast 的 from", fx, fy);
+    l_light_read_cast_point(L, "to", "light.cast 的 to", tx, ty);
+
+    // depth：必填，0..255；与遮挡者 depth 同口径（u8）。
+    lua_getfield(L, 1, "depth");
+    if (!lua_isnumber(L, -1)) {
+        const char* got = luaL_typename(L, -1);
+        lua_pop(L, 1);
+        light_raise("light.cast 的 depth", got, "0..255 的有限数字",
+                    "light.cast 的 depth 不是数字");
+    }
+    const double depth_v = static_cast<double>(lua_tonumber(L, -1));
+    lua_pop(L, 1);
+    if (!std::isfinite(depth_v) || depth_v < 0.0 || depth_v > 255.0) {
+        char got[64];
+        std::snprintf(got, sizeof(got), "depth=%g", depth_v);
+        light_raise("light.cast 的 depth", got, "0..255 的有限数字",
+                    "light.cast 的 depth 超出范围");
+    }
+
+    auto& r = engine_of(L).renderer();
+    if (!r.light_has_occluder_pools()) {
+        light_raise("light.cast 的遮挡者池", "一个池都没有",
+                    "先用 light.occluders.new(name) 建池",
+                    "light.cast 失败：遮挡者池不存在");
+    }
+    light::cast_query q;
+    q.from_x = fx;
+    q.from_y = fy;
+    q.to_x = tx;
+    q.to_y = ty;
+    q.depth = static_cast<std::uint8_t>(depth_v);
+    const light::cast_hit hit = r.light_cast(q);
+
+    lua_newtable(L);
+    lua_pushboolean(L, hit.blocked ? 1 : 0); lua_setfield(L, -2, "blocked");
+    lua_pushnumber(L, static_cast<lua_Number>(hit.hit_x)); lua_setfield(L, -2, "hit_x");
+    lua_pushnumber(L, static_cast<lua_Number>(hit.hit_y)); lua_setfield(L, -2, "hit_y");
+    lua_pushinteger(L, static_cast<lua_Integer>(hit.transmission));
+    lua_setfield(L, -2, "transmission");
+    lua_pushinteger(L, static_cast<lua_Integer>(hit.depth));
+    lua_setfield(L, -2, "depth");
+    return 1;
+}
+
 /// wag.light.load_shader(dir)
 int l_light_load_shader(lua_State* L) {
     if (!lua_isstring(L, 1)) {
@@ -5339,6 +5438,8 @@ void register_primitives(state& st, wag::engine& eng) {
     (lua_pushcclosure(L, (&l_light_get_space), 0), lua_setfield(L, -2, "get_space"));
     // C-021：读光图上某世界点的 pre-exposure 值；返回 { r, g, b }。
     (lua_pushcclosure(L, (&l_light_read_value), 0), lua_setfield(L, -2, "read"));
+    // C-022：CPU 几何遮挡查询；返回 { blocked, hit_x, hit_y, transmission, depth }。
+    (lua_pushcclosure(L, (&l_light_cast), 0), lua_setfield(L, -2, "cast"));
     (lua_pushcclosure(L, (&l_light_load_shader), 0), lua_setfield(L, -2, "load_shader"));
     (lua_pushcclosure(L, (&l_light_band), 0), lua_setfield(L, -2, "band"));
     (lua_pushcclosure(L, (&l_light_commit), 0), lua_setfield(L, -2, "commit"));

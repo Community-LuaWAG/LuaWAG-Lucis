@@ -111,6 +111,48 @@ std::size_t renderer::occluder_count() const noexcept {
 }
 
 // =============================================================================
+//  light.cast 的 renderer 侧桥接（C-022）
+//
+//  【这里只做三件事】
+//    · 按帧计数（256 上限）与一次 L2；
+//    · 遍历所有命名池，把每个池的最近命中合并成全局最近；
+//    · 返回 cast_hit（blocked / 命中点 / transmission / depth）。
+//  几何本身在 wag_light 的 light_query.cpp；这里不写任何旋转/求交公式。
+//
+//  【为什么遍历所有池】
+//    C-022 的 API 没有池名参数；遮挡者池是“关卡几何”的容器。cast 的语义
+//    是“这条线段有没有被任何遮挡者挡住”，所以把所有池并起来找最近命中。
+//    “池不存在”在 Lua 层判：一个池都没建过 ⇒ L3；有池但池空 ⇒ 无命中。
+//
+//  【为什么超限后返回未命中】
+//    256 是“每帧调用次数上限”。超过后不再遍历几何（避免脚本用查询拖慢
+//    帧），返回 blocked=false；同时每帧最多记一次 L2。Lua 层不把它当错误。
+// =============================================================================
+light::cast_hit renderer::light_cast(const light::cast_query& q) {
+    light::cast_hit hit;  // 默认 blocked=false、其余字段 0
+
+    // 计数在几何之前：超限调用不付遍历成本。
+    ++frame_light_casts_;
+    if (frame_light_casts_ > 256) {
+        if (!warned_light_casts_) {
+            warned_light_casts_ = true;
+            log::warn("light", log::format(
+                "light.cast 超过每帧上限",
+                "本帧已查询 " + std::to_string(frame_light_casts_) +
+                    " 次（上限 256）"));
+        }
+        return hit;
+    }
+
+    // 遍历所有池；cast_pool 只更新比当前更近的命中，所以最终是全局最近。
+    // 【遍历顺序】occluder_pools_ 是 std::map（按池名排序），结果确定。
+    for (const auto& kv : occluder_pools_) {
+        light::cast_pool(q, kv.second, hit);
+    }
+    return hit;
+}
+
+// =============================================================================
 //  遮挡者 → 遮蔽图（2026-11-18 灾后恢复，第 4 步）
 //
 //  遮蔽图约定（与 light.fs 对齐）：

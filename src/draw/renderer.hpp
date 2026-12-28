@@ -35,6 +35,7 @@
 #include "light/light.hpp"
 #include "light/light_frame.hpp"
 #include "light/light_pool.hpp"
+#include "light/light_query.hpp"
 #include "light/occluder_pool.hpp"
 #include "platform/window.hpp"
 #include "space/rect.hpp"
@@ -751,6 +752,21 @@ public:
  /// 刷新逐灯快照（C-005：1Hz 取本帧提交集合前 64 个）。
     void refresh_frame_lights_();
     [[nodiscard]] std::size_t occluder_count() const noexcept;
+    /// C-022：是否存在至少一个遮挡者池（cast 的“池不存在 ⇒ L3”判据）。
+    [[nodiscard]] bool light_has_occluder_pools() const noexcept {
+        return !occluder_pools_.empty();
+    }
+
+    /// C-022：CPU 几何查询——从 from 到 to 的线段被哪个遮挡者挡住。
+    ///
+    /// 【语义】只遍历遮挡者池的几何（矩形 + rot），不吃 image alpha，
+    ///   不读遮蔽图 / 光图，不碰 GL；结果与分辨率无关。
+    /// 【depth】只考虑 occluder.depth <= q.depth 的遮挡者；返回最近命中。
+    /// 【上限】每帧 256 次；超过 ⇒ 一次 L2，并返回未命中。
+    /// 【参数】非法（非有限 / 缺少 from 或 to）⇒ 由 Lua 原语层报 L3；
+    ///   本函数只处理已校验的值。
+    /// 【池不存在】由 Lua 原语层判断并 L3；本函数在无池时返回未命中。
+    [[nodiscard]] light::cast_hit light_cast(const light::cast_query& q);
 
  /// 光照统计快照（；帧末取一次，取后清零帧内计数）。
     struct light_stats_snapshot {
@@ -1525,6 +1541,11 @@ private:
     // 【为什么单独一组】64 是读回频率上限，不是填充/提交预算；两者互不替代。
     std::uint32_t frame_light_reads_ = 0;
     bool warned_light_reads_ = false;
+    // C-022：本帧 light.cast 次数与“超 256 已警告”标记（begin_frame 清零）。
+    // 【为什么和 read 分开】256 与 64 是两个独立的查询上限；合并会让
+    //   “读回超限”影响 cast 额度（或反过来），违反两条各自的频率护栏。
+    std::uint32_t frame_light_casts_ = 0;
+    bool warned_light_casts_ = false;
     light_stats_snapshot last_light_stats_{};
 
  /// 带（每帧声明；帧末清空）

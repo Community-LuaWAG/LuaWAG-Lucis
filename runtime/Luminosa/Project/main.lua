@@ -16,6 +16,8 @@
 --   11. 遮挡者池的 L3：重名建池 / 失效句柄 / 字段越界 / 池不存在。
 --   12. C-021 light.read：无光图 ⇒ 0；commit 后读中心 > 0；越界 ⇒ 0；
 --       参数非法 ⇒ L3；超过 64 次 ⇒ L2（日志可见，本测试只验证调用不崩）。
+--   13. C-022 light.cast：命中 / 不命中 / depth 过滤 / rot / transmission /
+--       最近命中；无池 ⇒ L3；参数非法 ⇒ L3；超过 256 次 ⇒ L2（同上）。
 --
 --  【怎么运行】
 --    本文件放在 <安装根>/Luminosa/Project/main.lua（由构建后的框架目录
@@ -478,6 +480,118 @@ local function test_d9_cross_band()
 end
 
 -- -----------------------------------------------------------------------------
+--  第五组：C-022 light.cast（CPU 几何；GameInit 里跑一次）
+-- -----------------------------------------------------------------------------
+--
+-- 【为什么放在 GameInit】
+--   cast 是纯 CPU 查询，不依赖帧、GL 或 commit；只要遮挡者池存在就能调。
+--   在 GameInit 建一个专用池、spawn 遮挡者、跑完断言、再全部 kill。
+--
+-- 【为什么池名用 cast_test】
+--   与其它测试的池分开；测试结束只 kill 遮挡者，池保留（cast 需要“池
+--   存在”）。池为空不影响画面（没有存活遮挡者）。
+--
+-- 【为什么先测“无池 L3”】
+--   契约失败条件之一就是“遮挡者池不存在 ⇒ L3”。本测试在第一个池建
+--   之前先 pcall 一次，验证这条；之后建池，再测几何。
+--
+-- 【为什么几何算例与探针重复】
+--   探针验证纯 C++ 几何；这里验证 Lua 表解析、字段名、返回值形状和
+--   renderer 桥接（计数 / 遍历池）。两层都需要，任何一层通过都不代表
+--   另一层通过。
+local function test_light_cast()
+    -- 1. 还没有任何遮挡者池 ⇒ L3。
+    local ok_no_pool = pcall(wag.light.cast, {
+        from = { x = -100.0, y = 0.0 },
+        to = { x = 100.0, y = 0.0 },
+        depth = 255,
+    })
+    check(ok_no_pool == false, "C-022：没有任何遮挡者池时 cast 报错（L3）")
+
+    -- 2. 建池 + 一个矩形遮挡者：中心 (0,0)，100×20，depth=100，transmission=42。
+    check(pcall(wag.light.occluders.new, "cast_test") == true,
+          "C-022：建遮挡者池 cast_test 成功")
+    local h = wag.light.occluders.spawn("cast_test", {
+        x = 0.0, y = 0.0, w = 100.0, h = 20.0, rot = 0.0,
+        depth = 100, transmission = 42,
+    })
+    check(h ~= nil and h ~= 0, "C-022：spawn 遮挡者成功")
+
+    -- 3. 穿过矩形：命中，进入点 x=-50，transmission=42，depth=100。
+    local hit = wag.light.cast {
+        from = { x = -100.0, y = 0.0 },
+        to = { x = 100.0, y = 0.0 },
+        depth = 255,
+    }
+    check(type(hit) == "table", "C-022：cast 返回表")
+    check(hit.blocked == true, "C-022：穿过矩形应命中")
+    check(math.abs(hit.hit_x - (-50.0)) < 0.01, "C-022：命中点 x=-50")
+    check(math.abs(hit.hit_y - 0.0) < 0.01, "C-022：命中点 y=0")
+    check(hit.transmission == 42, "C-022：transmission 原样返回 42")
+    check(hit.depth == 100, "C-022：返回命中者 depth=100")
+
+    -- 4. 不命中：矩形上方 y=20。
+    local miss = wag.light.cast {
+        from = { x = -100.0, y = 20.0 },
+        to = { x = 100.0, y = 20.0 },
+        depth = 255,
+    }
+    check(miss.blocked == false, "C-022：矩形上方不命中")
+    check(miss.hit_x == 0.0 and miss.hit_y == 0.0,
+          "C-022：无命中时 hit_x/hit_y 为 0")
+
+    -- 5. depth 过滤：查询 depth=50 应过滤掉 depth=100。
+    local filtered = wag.light.cast {
+        from = { x = -100.0, y = 0.0 },
+        to = { x = 100.0, y = 0.0 },
+        depth = 50,
+    }
+    check(filtered.blocked == false, "C-022：depth=50 过滤掉 depth=100")
+
+    -- 6. rot=90：矩形变成竖直 20×100；水平线 y=0 在 x=-10 进入。
+    wag.light.occluders.write(h, {
+        x = 0.0, y = 0.0, w = 100.0, h = 20.0, rot = 90.0,
+        depth = 100, transmission = 42,
+    })
+    local rot_hit = wag.light.cast {
+        from = { x = -100.0, y = 0.0 },
+        to = { x = 100.0, y = 0.0 },
+        depth = 255,
+    }
+    check(rot_hit.blocked == true, "C-022：rot=90 后水平线命中")
+    check(math.abs(rot_hit.hit_x - (-10.0)) < 0.01,
+          "C-022：rot=90 进入点 x=-10")
+
+    -- 7. 参数非法 ⇒ L3：缺 from / depth 越界 / from 非表。
+    check(pcall(wag.light.cast, { to = { x = 1.0, y = 0.0 }, depth = 255 })
+          == false, "C-022：缺 from ⇒ L3")
+    check(pcall(wag.light.cast, {
+        from = { x = 0.0, y = 0.0 }, to = { x = 1.0, y = 0.0 }, depth = 300,
+    }) == false, "C-022：depth=300 越界 ⇒ L3")
+    check(pcall(wag.light.cast, {
+        from = 5.0, to = { x = 1.0, y = 0.0 }, depth = 255,
+    }) == false, "C-022：from 不是表 ⇒ L3")
+
+    -- 8. 清理遮挡者（池保留；空池不影响画面）。
+    check(pcall(wag.light.occluders.kill, h) == true,
+          "C-022：kill 遮挡者成功")
+
+    -- 9. 超过 256 次：不崩、仍返回表；L2 由 engine.log 验证。
+    --    【为什么在 kill 之后】池仍然存在，调用仍然计数；无命中不是错误。
+    for i = 1, 260 do
+        local t = wag.light.cast {
+            from = { x = -100.0, y = 0.0 },
+            to = { x = 100.0, y = 0.0 },
+            depth = 255,
+        }
+        if type(t) ~= "table" then
+            check(false, "C-022：超过 256 次后 cast 仍返回表")
+            break
+        end
+    end
+end
+
+-- -----------------------------------------------------------------------------
 --  第六组：C-021 light.read（渲染帧里跑一次）
 -- -----------------------------------------------------------------------------
 --
@@ -535,6 +649,8 @@ function GameInit()
     test_pool_basics()
     -- 第二组：4096 与原子性。
     test_submit_limits()
+    -- 第五组：C-022 cast（纯 CPU；建池 / 几何 / L3）。
+    test_light_cast()
 
     -- C-021：无光图（从未 commit）时 read 应返回 {0,0,0}，不报错。
     local no_map = wag.light.read(0.0, 0.0)

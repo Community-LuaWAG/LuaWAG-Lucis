@@ -1371,6 +1371,9 @@ private:
  /// 在没有绑定任何图片时也能出正确的纯色。它是"纹理上传"这条路的
  /// 最小实例（glTexImage2D 路径打通的最小验收）。
     gl_api::uint_t white_texture_ = 0;
+    /// C-014：1×1 黑纹理。第一次有光 commit 之前 light_map_ 还没创建，
+    /// 场景 shader 的 u_light 仍要有一个合法采样目标（读到黑）。
+    gl_api::uint_t black_texture_ = 0;
 
  /// 顶点数组对象 / 顶点缓冲 / 索引缓冲（各一个；批形态乙下全体绘制共用）。
     gl_api::uint_t vao_ = 0;
@@ -2037,6 +2040,12 @@ private:
         gl_api::int_t u_kathetos = -1;
  /// `v_uv` → kathetos 归一化 UV 的仿射（C-011/C-030）：`v_uv * xy + zw`。
         gl_api::int_t u_kathetos_uv = -1;
+    /// C-014：场景 shader 的受光采样（V1 仅自定义场景 shader）。
+    /// u_light 固定绑单元 2；u_light_size 是光图像素尺寸；
+    /// u_light_uv 把渲染 UV 映射到光图 UV：render_uv * xy + zw。
+        gl_api::int_t u_light = -1;
+        gl_api::int_t u_light_size = -1;
+        gl_api::int_t u_light_uv = -1;
  /// 渲染盒（像素矩形；y 以帧缓冲左下为原点）—— 2026-11-16 新增（C3）。
  ///
  /// 【为什么给着色器】`v_uv` 覆盖的是**那个四边形**，而 `u_box` 覆盖的是

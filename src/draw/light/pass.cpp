@@ -509,6 +509,9 @@ void renderer::debug_light_selftest_() {
     if (!light_submit(&lh, 1, serr)) {
         fail_internal("光自检：submit 失败");
     }
+    // C-003 起 submit 只记账，不把灯推进 lights_；光通道的输入必须从提交
+    // 集合解析出来，否则 lights_ 为空、render_light_pass_ 会提前返回。
+    lights_ = resolve_submitted_lights_();
     render_light_pass_();
 
     const int cx = static_cast<int>(frame_box_[0] + frame_box_[2] * 0.5f);
@@ -523,6 +526,47 @@ void renderer::debug_light_selftest_() {
     log::record("light", log::format("自检",
                             ok ? "PASS：中心亮、边缘暗"
                                : "FAIL：光没有落到光图/合成"));
+
+    // C-014：用自定义场景 shader 采样 u_light，验证 flush 时的绑定与
+    // u_light_uv / u_light_size 变换（真实自定义 shader 路径）。
+    {
+        glDisable(GL_SCISSOR_TEST);
+        glViewport(0, 0, static_cast<int>(frame_pixel_[0]),
+                   static_cast<int>(frame_pixel_[1]));
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        const std::uint32_t sh = load_shader(
+            "light_sample_test",
+            "Luminosa/Project/shaders/light_sample_test.glsl");
+        set_shader(sh);
+        const float w = frame_pixel_[0];
+        const float h = frame_pixel_[1];
+        // 自定义 shader 的顶点按整帧像素；u/v 对 1×1 白纹理给 0..1，
+        // v 翻转使 v_uv.y=1 在顶部（与 render_uv / u_light_uv 同向）。
+        vertex v[4];
+        v[0].x = 0.0f; v[0].y = 0.0f; v[0].u = 0.0f; v[0].v = 1.0f;
+        v[1].x = w;    v[1].y = 0.0f; v[1].u = 1.0f; v[1].v = 1.0f;
+        v[2].x = w;    v[2].y = h;    v[2].u = 1.0f; v[2].v = 0.0f;
+        v[3].x = 0.0f; v[3].y = h;    v[3].u = 0.0f; v[3].v = 0.0f;
+        draw_vertices(0, 0, 0.0, v, 4);
+        sort_and_emit_draws_();
+        flush_batch_();
+        unsigned char sp[4] = {0, 0, 0, 0};
+        glReadPixels(cx, cy, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, sp);
+        const bool sample_ok = sp[0] > 20;
+        log::record("light", log::format(
+            "自检", sample_ok ? "PASS：u_light 采样到光图"
+                              : "FAIL：u_light 采样为 0"));
+        reset_shader();
+        unload_shader("light_sample_test");
+        // 只清本自检提交的句柄；不要清整个光池，否则会删掉 Project 在
+        // GameInit 里创建的光（WAG_LIGHT_SELFTEST 与 Project 同进程跑时）。
+        light_frame_.clear();
+        lights_.clear();
+        light_pool_.kill(lh);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 }
 

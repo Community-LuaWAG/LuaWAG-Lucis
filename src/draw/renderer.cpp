@@ -1383,6 +1383,10 @@ std::uint32_t renderer::load_shader(const std::string& name, const char* path) {
     s.u_kathetos = gl_api::get_uniform_location(prog, "u_kathetos");
  // C-011：`v_uv` → kathetos 归一化 UV 的仿射；与 `u_kathetos` 成对。
     s.u_kathetos_uv = gl_api::get_uniform_location(prog, "u_kathetos_uv");
+    // C-014：场景 shader 的受光采样；作者不声明就是 -1（不采样光图也合法）。
+    s.u_light = gl_api::get_uniform_location(prog, "u_light");
+    s.u_light_size = gl_api::get_uniform_location(prog, "u_light_size");
+    s.u_light_uv = gl_api::get_uniform_location(prog, "u_light_uv");
 
  // 【复用空槽】槽位下标固定；句柄 = 代数与槽位编码。
     std::uint32_t slot = 0;
@@ -1724,6 +1728,22 @@ void renderer::init_gl_resources_() {
     gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
  // ⚠️【WRAP 必须显式设成 clamp】缺省是 GL_REPEAT（= 取模）⇒ 图集上会绕回别处。
+    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
+                            static_cast<gl_api::int_t>(gl_api::clamp_to_edge));
+    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+                            static_cast<gl_api::int_t>(gl_api::clamp_to_edge));
+
+    // ---- C-014：1×1 黑纹理（u_light 在首次 commit 之前的兜底）----
+    // 【为什么需要】light_map_ 只在第一次“有光”的光通道里创建；在那之前
+    // 场景 shader 采样 u_light 需要一个合法纹理。绑白纹理会把整屏点亮，
+    // 所以必须是黑。
+    gl_api::gen_textures(1, &black_texture_);
+    gl_api::bind_texture(GL_TEXTURE_2D, black_texture_);
+    const std::uint8_t black_pixel[4] = {0x00, 0x00, 0x00, 0x00};
+    gl_api::tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, black_pixel);
+    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
                             static_cast<gl_api::int_t>(gl_api::clamp_to_edge));
     gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
@@ -2162,6 +2182,12 @@ void renderer::flush_batch_() {
     gl_api::bind_texture(GL_TEXTURE_2D, (pending_kathetos_tex_ != 0)
                                               ? pending_kathetos_tex_
                                               : default_kathetos_texture_);
+    // C-014：2 号单元 = 光图（全局绑定，不是批状态；不触发 flush）。
+    // 第一次有光 commit 之前 light_map_ 还没建 ⇒ 绑 1×1 黑纹理兜底。
+    gl_api::active_texture(0x84C2);
+    gl_api::bind_texture(GL_TEXTURE_2D, (light_map_.tex != 0)
+                                              ? light_map_.tex
+                                              : black_texture_);
     gl_api::active_texture(0x84C0);
     if (cs != nullptr) {
  // ---- 自定义着色器：一套自己的 uniform ----
@@ -2203,6 +2229,34 @@ void renderer::flush_batch_() {
             gl_api::uniform_4f(cs->u_kathetos_uv, pending_kathetos_uv_[0],
                                pending_kathetos_uv_[1], pending_kathetos_uv_[2],
                                pending_kathetos_uv_[3]);
+        }
+        if (cs->u_light >= 0) {
+ // C-014：光图固定绑 2 号单元；纹理本身在 flush 开头已绑。
+            gl_api::uniform_1i(cs->u_light, 2);
+        }
+        if (cs->u_light_size >= 0) {
+            gl_api::uniform_2f(
+                cs->u_light_size,
+                static_cast<gl_api::float_t>(
+                    (light_map_.w > 0) ? light_map_.w : light::map_width),
+                static_cast<gl_api::float_t>(
+                    (light_map_.h > 0) ? light_map_.h : light::map_height));
+        }
+        if (cs->u_light_uv >= 0) {
+ // C-014：render_uv → light_uv 的仿射；与光通道同一套 light_space_。
+ // 公式：light_uv = render_uv * (render_size/light_size)
+ //                    + (render_origin - light_origin)/light_size
+            float uv[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+            if (light_space_.is_valid() && light_space_.w > 0.0 &&
+                light_space_.h > 0.0 && render_space_.is_valid()) {
+                uv[0] = static_cast<float>(render_space_.w / light_space_.w);
+                uv[1] = static_cast<float>(render_space_.h / light_space_.h);
+                uv[2] = static_cast<float>(
+                    (render_space_.l - light_space_.l) / light_space_.w);
+                uv[3] = static_cast<float>(
+                    (render_space_.b - light_space_.b) / light_space_.h);
+            }
+            gl_api::uniform_4f(cs->u_light_uv, uv[0], uv[1], uv[2], uv[3]);
         }
     } else {
         gl_api::uniform_matrix_3fv(uniform_pixel_to_ndc_[vi], 1,

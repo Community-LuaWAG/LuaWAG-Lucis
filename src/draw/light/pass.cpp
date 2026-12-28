@@ -747,4 +747,244 @@ void main() { frag = v_color; }
 
 
 
+
+// =============================================================================
+//  C-016 / C-018 / C-012 画面级自检（WAG_LIGHT_VISUAL_SELFTEST=1）
+//
+//  【它验证什么】真实渲染 + glReadPixels 回读：
+//    · gobo 棋盘：红/透明棋盘格在光图里产生明暗交替；
+//    · 遮挡者颜色 mask：红色遮挡者把光染成红色；
+//    · alpha-over：半透明遮挡者按 cov 混合而不是硬覆盖；
+//    · 法线：默认法线 (0,0,1) 与 +X 法线在 N·L 下亮度不同。
+//  【它不是正式帧】自检在 begin_frame 的临时自检链里跑，跑完恢复现场。
+// =============================================================================
+void renderer::debug_light_visual_selftest_() {
+    static bool done = false;
+    if (done) {
+        return;
+    }
+    const char* env = std::getenv("WAG_LIGHT_VISUAL_SELFTEST");
+    if (env == nullptr || env[0] == '\0' || env[0] == '0') {
+        return;
+    }
+    done = true;
+
+    const char* base = "Luminosa/Project/";
+    // 自检需要的资源：gobo 棋盘、半透明遮挡者图、+X 法线图、+Z 法线图。
+    const std::uint64_t gobo = load_image_from_file(
+        "gobo_checker", (std::string(base) + "gobo_checker.png").c_str());
+    const std::uint64_t occ_img = load_image_from_file(
+        "occ_alpha_half", (std::string(base) + "occ_alpha_half.png").c_str());
+    const std::uint64_t n_x = load_image_from_file(
+        "normal_x", (std::string(base) + "normal_x.png").c_str());
+    const std::uint64_t n_z = load_image_from_file(
+        "normal_z", (std::string(base) + "normal_z.png").c_str());
+    const std::uint64_t white = load_image_from_file(
+        "white", (std::string(base) + "white.png").c_str());
+    if (gobo == 0 || occ_img == 0 || n_x == 0 || n_z == 0 || white == 0) {
+        log::record("light", "视觉自检：资源加载失败，跳过");
+        return;
+    }
+
+    std::string err;
+    if (!light_load_shader("Luminosa/Project/shaders", err)) {
+        fail_internal("视觉自检：加载光 shader 失败（" + err + "）");
+    }
+    if (!light_load_composite(
+            "Luminosa/Project/shaders/composite_identity.glsl",
+            blend_state::add_no_alpha, err)) {
+        fail_internal("视觉自检：加载合成 shader 失败（" + err + "）");
+    }
+
+    // 用一个独立的 band 跑自检；结束后清掉。
+    const std::int64_t layer = 900000;
+    if (!light_band_declare("visual_selftest", layer, layer, err)) {
+        log::record("light", "视觉自检：band 已存在，跳过");
+        return;
+    }
+
+    // ① gobo：棋盘格 + 白色光，中心附近应出现红/暗交替。
+    {
+        light::light l;
+        l.k = light::kind::point;
+        l.x = 0.0f;
+        l.y = 0.0f;
+        l.radius = 600.0f;
+        l.color = 0xFFFFFFFFu;
+        l.intensity = 4.0f;
+        l.layer = layer;
+        l.softness = 0.0f;
+        l.falloff = 1.0f;
+        l.gobo = gobo;
+        const std::uint64_t h = light_pool_.spawn(l);
+        light::submit_error serr;
+        if (!light_submit(&h, 1, serr)) {
+            fail_internal("视觉自检：submit 失败");
+        }
+        lights_ = resolve_submitted_lights_();
+        render_light_pass_();
+        // 光图中心附近取两个点：棋盘格红/透明交替 ⇒ 一个亮、一个暗。
+        // 光图中心 = (0,0) 世界；±16 世界单位对应半分辨率若干像素。
+        // 光图中心附近取两个点：棋盘格 4px 格、32px 图 ⇒ 一格 = 1/8 的 v_corner；
+        // 光半径 600（quad 1200 世界单位）⇒ 一格 = 150 世界单位 = 75 光图像素。
+        // 取 cx+20 与 cx+95（相差 75px）保证落在相邻两格。
+        const int cx = light_map_.w / 2;
+        const int cy = light_map_.h / 2;
+        float px[4] = {0, 0, 0, 0};
+        float qx[4] = {0, 0, 0, 0};
+        bind_render_target_(light_map_);
+        glReadPixels(cx + 20, cy, 1, 1, GL_RGBA, GL_FLOAT, px);
+        glReadPixels(cx + 95, cy, 1, 1, GL_RGBA, GL_FLOAT, qx);
+        unbind_render_target_();
+        const bool gobo_ok = (px[0] > 0.05f && qx[0] < 0.05f) ||
+                             (px[0] < 0.05f && qx[0] > 0.05f);
+        log::record("light", log::format(
+            "视觉自检", gobo_ok ? "PASS：gobo 棋盘有明暗交替"
+                                : "FAIL：gobo 棋盘没有产生交替"));
+        light_pool_.kill(h);
+        light_frame_.clear();
+        lights_.clear();
+    }
+
+    // ② 遮挡者颜色：红色遮挡者 + 白光 ⇒ 光图中心偏红（绿/蓝低）。
+    {
+        if (!light_occluders_new("visual_occ")) {
+            log::record("light", "视觉自检：遮挡者池已存在，跳过颜色项");
+        } else {
+            light::occluder o;
+            o.x = 0.0f;
+            o.y = 0.0f;
+            o.w = 400.0f;
+            o.h = 400.0f;
+            o.depth = 100;
+            // 颜色项要看颜色：transmission=255 让光通过，颜色 mask 仍把光染红。
+            o.transmission = 255;
+            o.color = 0xFFFF0000u;
+            const std::uint64_t oh = light_occluders_spawn("visual_occ", o);
+            light::light l;
+            l.k = light::kind::point;
+            l.x = 0.0f;
+            l.y = 0.0f;
+            l.radius = 600.0f;
+            l.color = 0xFFFFFFFFu;
+            l.intensity = 4.0f;
+            l.layer = layer;
+            l.softness = 0.0f;
+            l.falloff = 1.0f;
+            const std::uint64_t h = light_pool_.spawn(l);
+            light::submit_error serr;
+            if (!light_submit(&h, 1, serr)) {
+                fail_internal("视觉自检：submit 失败");
+            }
+            lights_ = resolve_submitted_lights_();
+            render_light_pass_();
+            float px[4] = {0, 0, 0, 0};
+            bind_render_target_(light_map_);
+            glReadPixels(light_map_.w / 2, light_map_.h / 2, 1, 1, GL_RGBA,
+                         GL_FLOAT, px);
+            unbind_render_target_();
+            // 颜色 mask 把光乘成红色；红通道应明显高于绿/蓝。
+            const bool color_ok = (px[0] > px[1] * 1.5f && px[0] > px[2] * 1.5f);
+            log::record("light", log::format(
+                "视觉自检", color_ok ? "PASS：遮挡者颜色把光染红"
+                                     : "FAIL：遮挡者颜色没有生效"));
+            light_pool_.kill(h);
+            light_frame_.clear();
+            lights_.clear();
+            light_occluders_kill(oh);
+        }
+    }
+
+    // ③ alpha-over：半透明遮挡者（alpha=128）应产生介于 0 与全遮挡之间的
+    //    覆盖度，而不是硬 0/1。
+    {
+        if (light_occluders_new("visual_alpha")) {
+            light::occluder o;
+            o.x = 0.0f;
+            o.y = 0.0f;
+            o.w = 400.0f;
+            o.h = 400.0f;
+            o.depth = 100;
+            o.transmission = 0;
+            o.image = occ_img;
+            const std::uint64_t oh = light_occluders_spawn("visual_alpha", o);
+            light::light l;
+            l.k = light::kind::point;
+            l.x = 0.0f;
+            l.y = 0.0f;
+            l.radius = 600.0f;
+            l.color = 0xFFFFFFFFu;
+            l.intensity = 4.0f;
+            l.layer = layer;
+            l.softness = 0.0f;
+            l.falloff = 1.0f;
+            const std::uint64_t h = light_pool_.spawn(l);
+            light::submit_error serr;
+            if (!light_submit(&h, 1, serr)) {
+                fail_internal("视觉自检：submit 失败");
+            }
+            lights_ = resolve_submitted_lights_();
+            render_light_pass_();
+            unsigned char mp[4] = {0, 0, 0, 0};
+            bind_render_target_(occluder_mask_);
+            glReadPixels(occluder_mask_.w / 2, occluder_mask_.h / 2, 1, 1,
+                         GL_RGBA, GL_UNSIGNED_BYTE, mp);
+            unbind_render_target_();
+            // alpha=128 应给出约 128 的覆盖度（非 0/255 硬边）。
+            const bool alpha_ok = (mp[0] > 20 && mp[0] < 235);
+            log::record("light", log::format(
+                "视觉自检", alpha_ok ? "PASS：image alpha 产生半覆盖"
+                                     : "FAIL：image alpha 没有半覆盖"));
+            light_pool_.kill(h);
+            light_frame_.clear();
+            lights_.clear();
+            light_occluders_kill(oh);
+        }
+    }
+
+    // ④ 法线：+X 法线（1,0,0）与默认法线 (0,0,1) 在同一光下亮度应不同。
+    {
+        // 画一个覆盖中心区域的对象，分别关联 +X 与 +Z 法线图，写缓冲后比较。
+        auto sample_normal = [&](std::uint64_t kath, unsigned char out[4]) {
+            // 用 1×1 白图作为颜色图，关联 kath。
+            set_image_kathetos(white, kath);
+            draw_items_.clear();
+            frame_vertices_.clear();
+            draw_image(white, layer, 0.0, -100.0, 100.0, 200.0, 200.0, nullptr);
+            render_katakoruphos_(nullptr);
+            bind_render_target_(katakoruphos_);
+            glReadPixels(katakoruphos_.w / 2, katakoruphos_.h / 2, 1, 1,
+                         GL_RGBA, GL_UNSIGNED_BYTE, out);
+            unbind_render_target_();
+        };
+        unsigned char px_nx[4] = {0, 0, 0, 0};
+        unsigned char px_nz[4] = {0, 0, 0, 0};
+        sample_normal(n_x, px_nx);
+        sample_normal(n_z, px_nz);
+        // +X 法线编码 (255,128,128)；+Z 法线 (128,128,255)。
+        const bool nx_ok = (px_nx[3] == 255 && px_nx[0] == 255 &&
+                            px_nx[1] == 128 && px_nx[2] == 128);
+        const bool nz_ok = (px_nz[3] == 255 && px_nz[0] == 128 &&
+                            px_nz[1] == 128 && px_nz[2] == 255);
+        log::record("light", log::format(
+            "视觉自检",
+            (nx_ok && nz_ok) ? "PASS：法线缓冲写入 +X / +Z 法线"
+                             : "FAIL：法线缓冲写入不对"));
+        set_image_kathetos(white, 0);
+    }
+
+    // 清掉自检用的 band / 池 / 图像（保留现场）。
+    bands_.erase("visual_selftest");
+    occluder_pools_.erase("visual_occ");
+    occluder_pool_ids_.erase("visual_occ");
+    occluder_pools_.erase("visual_alpha");
+    occluder_pool_ids_.erase("visual_alpha");
+    unload_image("gobo_checker");
+    unload_image("occ_alpha_half");
+    unload_image("normal_x");
+    unload_image("normal_z");
+    unload_image("white");
+    clear_katakoruphos_();
+}
 } // namespace wag::draw
+

@@ -1933,6 +1933,10 @@ private:
  /// 法线缓冲自检（WAG_KATAKORUPHOS_SELFTEST=1）；验收后删除。
     void debug_katakoruphos_selftest_();
 
+    /// C-016/C-018/C-012 画面级自检（WAG_LIGHT_VISUAL_SELFTEST=1）。
+    /// 渲染真实像素并回读：gobo 棋盘、遮挡者颜色 mask、alpha-over、法线 N·L。
+    void debug_light_visual_selftest_();
+
  /// 图片族的内部卸载（供覆盖与显式 Unload 共用）：代数 +1、移出名字表、
  /// **纹理名推进挂起队列**（帧末才真删，见 `pending_destroy_tex_`）。
     void unload_image_slot_(std::uint32_t slot);

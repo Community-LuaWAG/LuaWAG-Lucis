@@ -56,6 +56,9 @@ gobo 采样 UV 是光的四边形角 `a_corner`（0..1）；引擎按 gobo 纹�
 无 gobo 的灯用 1×1 白纹理（采样得到 1）。`u_gobo` 与 `u_mask_color` 在旧 v1 shader 里
 不声明就是 `-1`，引擎跳过设置，行为不变。
 
+画面级自检：`WAG_LIGHT_VISUAL_SELFTEST=1` 渲染真实像素并回读，验证 gobo 棋盘明暗交替、
+遮挡者颜色把光染红、`image` alpha 半覆盖、法线缓冲 +X / +Z 写入。
+
 `u_mask_color` 与遮蔽图分开存：`transmission` 仍在遮蔽图的 B，颜色在独立 color mask；
 引擎不做颜色乘法，由光 shader 决定怎么乘进光。
 

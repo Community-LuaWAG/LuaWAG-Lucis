@@ -103,6 +103,32 @@ bool renderer::light_occluders_alive(std::uint64_t h) const {
     return false;
 }
 
+bool renderer::light_occluders_get(std::uint64_t h,
+                                   light::occluder& out) const {
+    const std::uint64_t index = h & 0x7FFFu;
+    const std::uint64_t pool = (h >> 15) & 0xFFFu;
+    const std::uint64_t gen = h >> 27;
+    // 关键判界：合法下标 0..capacity-1；低 15 位可取到 capacity（32767），
+    // 直接 at() 会越界读 vector（未定义行为）。
+    if (index >= light::occluder_pool::capacity) {
+        return false;
+    }
+    for (const auto& kv : occluder_pools_) {
+        const auto id_it = occluder_pool_ids_.find(kv.first);
+        if (id_it == occluder_pool_ids_.end() ||
+            static_cast<std::uint64_t>(id_it->second) != pool) {
+            continue;
+        }
+        const light::occluder& o = kv.second.at(static_cast<std::uint32_t>(index));
+        if (!o.alive || o.gen != gen) {
+            return false;
+        }
+        out = o;
+        return true;
+    }
+    return false;
+}
+
 std::size_t renderer::occluder_count() const noexcept {
     std::size_t n = 0;
     for (const auto& kv : occluder_pools_) {

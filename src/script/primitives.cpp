@@ -5172,25 +5172,13 @@ int l_light_occluders_write(lua_State* L) {
     // 先按旧值拷贝，再让解析只覆盖表里出现的字段。
     // 【为什么不直接让池做部分更新】池只接受完整 occluder（与 light_pool 同规）；
     // 部分更新在 Lua 边界做，池不需要知道哪些字段可省略。
+    // 【判界】旧值通过 renderer 的 light_occluders_get 取；它先检查句柄下标
+    // 是否 < 池容量，再检查存活与代数，绝不把越界下标传给 pool::at()。
     light::occluder o;
-    {
-        const std::uint64_t index = h & 0x7FFFu;
-        const std::uint64_t pool = (h >> 15) & 0xFFFu;
-        const std::uint64_t gen = h >> 27;
-        for (const auto& kv : engine_of(L).renderer().occluder_pools_view()) {
-            const auto id_it =
-                engine_of(L).renderer().occluder_pool_ids_view().find(kv.first);
-            if (id_it == engine_of(L).renderer().occluder_pool_ids_view().end() ||
-                static_cast<std::uint64_t>(id_it->second) != pool) {
-                continue;
-            }
-            const light::occluder& old =
-                kv.second.at(static_cast<std::uint32_t>(index));
-            if (old.alive && old.gen == gen) {
-                o = old;
-            }
-            break;
-        }
+    if (!engine_of(L).renderer().light_occluders_get(h, o)) {
+        // 失效句柄：与 write 的失败条件一致 ⇒ L3（不进入部分更新解析）。
+        light_raise("light.occluders.write 的 handle", "句柄已失效",
+                    "一个仍存活的遮挡者句柄", "遮挡者句柄已失效");
     }
     // 解析覆盖：l_light_read_occluder 的 write 版本用旧值作为缺省。
     o = l_light_read_occluder(L, 2, o, false);

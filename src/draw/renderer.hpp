@@ -764,6 +764,12 @@ public:
     bool light_occluders_write(std::uint64_t h, const light::occluder& o);
     bool light_occluders_kill(std::uint64_t h);
     [[nodiscard]] bool light_occluders_alive(std::uint64_t h) const;
+    /// C-018：按句柄取旧遮挡者（查询语义；句柄失效/越界 ⇒ false，不报错）。
+    /// 【为什么单独提供】write 的部分更新需要旧值；句柄低 15 位可能取到
+    ///   32767（池容量是 32767，合法下标 0..32766），调用方必须先判界，
+    ///   不能让 occluder_pool::at() 直接越界读 vector。
+    [[nodiscard]] bool light_occluders_get(std::uint64_t h,
+                                           light::occluder& out) const;
     /// 本帧已提交的逐灯快照（C-005：1Hz 取本帧提交集合前 64 个）。
     [[nodiscard]] const std::vector<light::light>& frame_lights() const noexcept {
         return frame_lights_;
@@ -775,15 +781,6 @@ public:
     /// C-022：是否存在至少一个遮挡者池（cast 的“池不存在 ⇒ L3”判据）。
     [[nodiscard]] bool light_has_occluder_pools() const noexcept {
         return !occluder_pools_.empty();
-    }
-    /// C-018：遮挡者池与池 id 的只读视图（Lua write 部分更新读取旧值用）。
-    [[nodiscard]] const std::map<std::string, light::occluder_pool>&
-    occluder_pools_view() const noexcept {
-        return occluder_pools_;
-    }
-    [[nodiscard]] const std::map<std::string, int>&
-    occluder_pool_ids_view() const noexcept {
-        return occluder_pool_ids_;
     }
 
     /// C-022：CPU 几何查询——从 from 到 to 的线段被哪个遮挡者挡住。

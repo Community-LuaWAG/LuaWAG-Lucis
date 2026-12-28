@@ -14,6 +14,8 @@
 --       有带未 commit 不画；提交光 layer 不在任何带 ⇒ commit 时 L3。
 --   10. 字段级 L3：类型不对 / 必填缺失 / 枚举未知 / 越界 / 非有限。
 --   11. 遮挡者池的 L3：重名建池 / 失效句柄 / 字段越界 / 池不存在。
+--   12. C-021 light.read：无光图 ⇒ 0；commit 后读中心 > 0；越界 ⇒ 0；
+--       参数非法 ⇒ L3；超过 64 次 ⇒ L2（日志可见，本测试只验证调用不崩）。
 --
 --  【怎么运行】
 --    本文件放在 <安装根>/Luminosa/Project/main.lua（由构建后的框架目录
@@ -476,6 +478,56 @@ local function test_d9_cross_band()
 end
 
 -- -----------------------------------------------------------------------------
+--  第六组：C-021 light.read（渲染帧里跑一次）
+-- -----------------------------------------------------------------------------
+--
+-- 【为什么放在 MainRenderFunc】
+--   光图只有 commit 之后才有本帧意义；在 GameInit 里没有光图，只能测
+--   “无光图 ⇒ 0”。这里在 commit 之后读中心 / 越界 / 参数 L3。
+--
+-- 【为什么只读 (0,0) 与越界，不验证精确亮度】
+--   精确亮度取决于作者光 shader 与光强；Project 的 light.vs/light.fs 是
+--   引擎默认测试 shader，不是本测试要验证的对象。这里只验证“有光时
+--   非零、越界为零、返回值形状正确”。
+--
+-- 【为什么超过 64 次只验证“不崩”】
+--   L2 是日志级别，Lua 层没有读取日志的原语。真实 L2 由实机运行后
+--   检查 engine.log 验证（测试报告会记录）；这里连续调用 70 次，确认
+--   超过上限后仍返回表、不抛错。
+local function test_light_read()
+    -- 1. 无光图：在第一次 commit 之前读，应返回 {0,0,0}，不报错。
+    --    注意：此调用放在 GameInit 里更干净；这里已 commit 过，跳过。
+    -- 2. commit 之后读光源附近（本帧 pool_test 光在 (50,0) 半径 100）。
+    local v = wag.light.read(50.0, 0.0)
+    check(type(v) == "table", "C-021：read 返回表")
+    check(type(v.r) == "number" and type(v.g) == "number" and
+          type(v.b) == "number", "C-021：read 返回 r/g/b 数字")
+    check(v.r > 0.0, "C-021：commit 后光源附近 r > 0")
+    check(v.g > 0.0, "C-021：commit 后光源附近 g > 0")
+    check(v.b > 0.0, "C-021：commit 后光源附近 b > 0")
+
+    -- 3. 越界：远离 light space ⇒ {0,0,0}，不报错。
+    local o = wag.light.read(100000.0, 100000.0)
+    check(o.r == 0.0 and o.g == 0.0 and o.b == 0.0,
+          "C-021：越界返回 {0,0,0}")
+
+    -- 4. 参数非法 ⇒ L3（与 light.exposure 同规：只拦非有限/类型错）。
+    check(pcall(wag.light.read, "x", 0.0) == false,
+          "C-021：x 非数字 ⇒ L3")
+    check(pcall(wag.light.read, 0.0, 0.0 / 0.0) == false,
+          "C-021：y=NaN ⇒ L3")
+
+    -- 5. 超过 64 次：不崩、仍返回表；L2 由 engine.log 验证。
+    for i = 1, 70 do
+        local t = wag.light.read(50.0, 0.0)
+        if type(t) ~= "table" then
+            check(false, "C-021：超过 64 次后 read 仍返回表")
+            break
+        end
+    end
+end
+
+-- -----------------------------------------------------------------------------
 --  GameInit
 -- -----------------------------------------------------------------------------
 function GameInit()
@@ -483,6 +535,12 @@ function GameInit()
     test_pool_basics()
     -- 第二组：4096 与原子性。
     test_submit_limits()
+
+    -- C-021：无光图（从未 commit）时 read 应返回 {0,0,0}，不报错。
+    local no_map = wag.light.read(0.0, 0.0)
+    check(type(no_map) == "table", "C-021：无光图时 read 返回表")
+    check(no_map.r == 0.0 and no_map.g == 0.0 and no_map.b == 0.0,
+          "C-021：无光图时 read 返回 {0,0,0}")
 
     -- 准备一个背景 shader（可选；没有也能跑，只是画面黑）。
     local ok, bg = pcall(shader.load, "pool_test_bg", ASSET_DIR .. "/shaders/bg.glsl")
@@ -517,6 +575,12 @@ function MainRenderFunc()
     end
 
     test_render_frame()
+
+    -- 第六组：C-021 read（只跑一次；在 commit 之后）。
+    if not M.read_checked then
+        M.read_checked = true
+        test_light_read()
+    end
 
     -- 120 帧后汇总退出。
     if M.frame == 120 then

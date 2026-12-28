@@ -716,7 +716,20 @@ public:
     void light_set_space(const space::rect& r) noexcept;
     [[nodiscard]] space::rect light_space() const noexcept { return light_space_; }
 
- /// 每帧由帧结构传入当前 render；只在作者未显式设置时提供默认值。
+    /// C-021：读取光图上某世界点的 pre-exposure 值（RGB）。
+    ///
+    /// 【输入】世界坐标 (x, y)；输出写入 out_rgb[3]（调用方保证非空）。
+    /// 【读哪张图】最近一次“有光 commit / 默认单带光通道”留下的 light_map_；
+    ///   没有光图（从未渲染过光）⇒ 输出 0，不报错。
+    /// 【越界】世界点在 light_space_ 之外 ⇒ 输出 0，不报错。
+    /// 【采样】半分辨率双线性；与光图/light.vs 同一套世界→UV 变换。
+    /// 【曝光】读 pre-exposure 值，不乘曝光。
+    /// 【上限】每帧 64 次；超过 ⇒ 一次 L2；超过后的返回值固定为 0。
+    /// 【GL】只读：绑定 GL_READ_FRAMEBUFFER 后 glReadPixels，再恢复原绑定；
+    ///   不改 viewport / scissor / draw framebuffer。
+    void light_read(float x, float y, float out_rgb[3]);
+
+    /// 每帧由帧结构传入当前 render；只在作者未显式设置时提供默认值。
     void set_render_space(const space::rect& r) noexcept;
 
  /// 载入光 shader（目录；读 light.vs / light.fs）。失败 ⇒ 返回 false + err。
@@ -1508,6 +1521,10 @@ private:
     bool new_over_lights_ = false;
     bool new_over_fill_ = false;
     bool new_over_commits_ = false;
+    // C-021：本帧 light.read 次数与“超 64 已警告”标记（begin_frame 清零）。
+    // 【为什么单独一组】64 是读回频率上限，不是填充/提交预算；两者互不替代。
+    std::uint32_t frame_light_reads_ = 0;
+    bool warned_light_reads_ = false;
     light_stats_snapshot last_light_stats_{};
 
  /// 带（每帧声明；帧末清空）

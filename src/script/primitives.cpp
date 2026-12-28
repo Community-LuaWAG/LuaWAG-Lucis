@@ -4720,6 +4720,44 @@ int l_light_get_space(lua_State* L) {
     return 1;
 }
 
+/// wag.light.read(x, y) -> { r, g, b }
+///
+/// 【语义（C-021）】读光图（pre-exposure）上某世界点的值；不是读合成后的
+///   场景，也不是重算光池。读的是最近一次“有光 commit / 默认单带光通道”
+///   留下的光图。
+/// 【参数】x / y 必须是有限数字；类型不对或非有限 ⇒ L3（与 exposure 同规）。
+///   越界不是错误：返回 { 0, 0, 0 }。
+/// 【为什么返回表而不是三个值】契约定的是 `{ r, g, b }`；表让调用点能
+///   按字段读，也与 get_space 的返回形状一致。
+/// 【为什么函数名带 _value】本文件已有一个 l_light_read 用于“把 Lua 表读成
+///   light 定义”；同名重载会让 lua_pushcclosure 的取址有歧义。
+int l_light_read_value(lua_State* L) {
+    // 参数校验：两个都必须是有限数字。
+    // 【为什么不接受缺省】光图查询没有“默认点”；缺参数就是调用者写错，
+    //   属于参数非法 ⇒ L3（C-021 的“失败”一条也把参数非法归为 L3）。
+    for (int i = 1; i <= 2; ++i) {
+        if (!lua_isnumber(L, i)) {
+            light_raise((i == 1) ? "light.read 的 x" : "light.read 的 y",
+                        luaL_typename(L, i), "一个有限数字",
+                        "light.read 的参数不是数字");
+        }
+        if (!std::isfinite(static_cast<double>(lua_tonumber(L, i)))) {
+            light_raise((i == 1) ? "light.read 的 x" : "light.read 的 y",
+                        "NaN/Inf", "一个有限数字", "light.read 的参数必须有限");
+        }
+    }
+    const double x = static_cast<double>(lua_tonumber(L, 1));
+    const double y = static_cast<double>(lua_tonumber(L, 2));
+    float rgb[3] = {0.0f, 0.0f, 0.0f};
+    engine_of(L).renderer().light_read(static_cast<float>(x),
+                                       static_cast<float>(y), rgb);
+    lua_newtable(L);
+    lua_pushnumber(L, static_cast<lua_Number>(rgb[0])); lua_setfield(L, -2, "r");
+    lua_pushnumber(L, static_cast<lua_Number>(rgb[1])); lua_setfield(L, -2, "g");
+    lua_pushnumber(L, static_cast<lua_Number>(rgb[2])); lua_setfield(L, -2, "b");
+    return 1;
+}
+
 /// wag.light.load_shader(dir)
 int l_light_load_shader(lua_State* L) {
     if (!lua_isstring(L, 1)) {
@@ -5299,6 +5337,8 @@ void register_primitives(state& st, wag::engine& eng) {
     (lua_pushcclosure(L, (&l_light_exposure), 0), lua_setfield(L, -2, "exposure"));
     (lua_pushcclosure(L, (&l_light_set_space), 0), lua_setfield(L, -2, "set_space"));
     (lua_pushcclosure(L, (&l_light_get_space), 0), lua_setfield(L, -2, "get_space"));
+    // C-021：读光图上某世界点的 pre-exposure 值；返回 { r, g, b }。
+    (lua_pushcclosure(L, (&l_light_read_value), 0), lua_setfield(L, -2, "read"));
     (lua_pushcclosure(L, (&l_light_load_shader), 0), lua_setfield(L, -2, "load_shader"));
     (lua_pushcclosure(L, (&l_light_band), 0), lua_setfield(L, -2, "band"));
     (lua_pushcclosure(L, (&l_light_commit), 0), lua_setfield(L, -2, "commit"));

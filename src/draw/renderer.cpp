@@ -652,6 +652,12 @@ void renderer::begin_frame(const space::transform& transform,
     new_over_commits_ = false;
     band_mask_active_ = false;
 
+ // C-021：读回次数与“本帧已提示超限”按帧清零。
+ // 【为什么每帧清零】64 是“每帧”上限；每帧超过时最多提示一次，
+ //   下一帧重新计数、重新允许一次 L2。
+    frame_light_reads_ = 0;
+    warned_light_reads_ = false;
+
  // C-013：每帧渲染开始时检查 light space 与逻辑 render 是否一致。
  // 【位置】在 begin_frame 里、紧挨着帧状态清零 —— 这是“渲染开始”的唯一
  //   落点（set_render_space 已在本函数之前由帧管线调用）。不是 set_space

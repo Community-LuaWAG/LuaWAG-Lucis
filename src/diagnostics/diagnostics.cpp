@@ -497,6 +497,8 @@ void write_perf_line(const perf_sample& s) noexcept {
         append_double(line, s.light_mask_ms, "%.3f");
         line += ",\"light_composite_ms\":";
         append_double(line, s.light_composite_ms, "%.3f");
+        line += ",\"light_textures\":";
+        line += std::to_string(s.light_textures);
 
         // 逐灯快照只在约 1 Hz 的采样行出现；普通帧省略，避免日志膨胀。
         if (s.has_lights_snapshot) {

@@ -389,6 +389,7 @@ void frame_pipeline::run_one_frame(engine& eng) {
         sample.light_cpu_ms = ls.cpu_ms;
         sample.light_mask_ms = ls.mask_ms;
         sample.light_composite_ms = ls.composite_ms;
+        sample.light_textures = ls.textures;
 
         // 逐灯快照约 1 Hz；普通帧不写数组，避免 perf_log 膨胀。
         std::vector<wag::diagnostics::light_log_entry> light_entries;
@@ -429,11 +430,13 @@ void frame_pipeline::run_one_frame(engine& eng) {
             sample.lights_truncated = frame_lights.size() > kMaxLightEntries;
         }
 
-        if (ls.over_lights || ls.over_fill || ls.over_commits) {
+        if (ls.over_lights || ls.over_fill || ls.over_commits ||
+            ls.over_textures) {
             // C-005：L1@256 是性能提示（record）；fill >32× / commits >8 才是
             // L2（warn）。三条线若混在一个 level 里，256 就会被误记成警告。
             // 这里按"是否包含 L2 项"决定 level：只有 256 越线时记 record。
-            const bool warn_level = ls.over_fill || ls.over_commits;
+            const bool warn_level = ls.over_fill || ls.over_commits ||
+                                    ls.over_textures;
             std::string got;
             std::string want;
             if (ls.over_lights) {
@@ -447,6 +450,10 @@ void frame_pipeline::run_one_frame(engine& eng) {
             if (ls.over_commits) {
                 got += "commits=" + std::to_string(ls.commits) + ";";
                 want += "commits<=8;";
+            }
+            if (ls.over_textures) {
+                got += "textures=" + std::to_string(ls.textures) + ";";
+                want += "textures<=64;";
             }
             wag::diagnostics::error_record er;
             er.level = warn_level ? "warn" : "record";
@@ -525,6 +532,7 @@ void frame_pipeline::run_one_frame(engine& eng) {
             ch.publish("light.bands", std::to_string(L.bands));
             ch.publish("light.commits", std::to_string(L.commits));
             ch.publish("light.fill_ratio", std::to_string(L.fill_ratio));
+            ch.publish("light.textures", std::to_string(L.textures));
         }
 
  // ---- 池子占用（1 Hz）----

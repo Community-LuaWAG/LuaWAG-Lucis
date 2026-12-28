@@ -4,6 +4,7 @@
 //  【职责】
 //    · 池的增删改查（句柄规则见 D1）
 //    · 每帧把存活的遮挡者画进半分辨率 RGBA8 遮蔽图（R=覆盖，B=透射）
+//    · C-018：同一批遮挡者再画进独立颜色 mask（RGB=颜色，A=覆盖）
 //    · 一个自检：近遮挡者必须覆盖远遮挡者
 //  【坐标】世界坐标 → 光图 NDC：由当前 light space 的 l/b/w/h 决定
 //  （默认取启动后的 render；见 wag.light.set_space）。
@@ -153,66 +154,101 @@ light::cast_hit renderer::light_cast(const light::cast_query& q) {
 }
 
 // =============================================================================
-//  遮挡者 → 遮蔽图（2026-11-18 灾后恢复，第 4 步）
+//  遮挡者 → 遮蔽图 / 颜色 mask（2026-11-18 灾后恢复，第 4 步；C-018 扩展）
 //
 //  遮蔽图约定（与 light.fs 对齐）：
-//    R = 覆盖（1 = 挡住）
-//    B = 透射（0 = 全挡，1 = 全透）
-//    G = 0
+//    R = 覆盖度（alpha-over 累积）
+//    G = 深度/保留（现状 0）
+//    B = 透射率（按同一覆盖度做 over）
+//    A = 保留
+//  颜色 mask 约定（C-018）：
+//    RGB = 遮挡者颜色（按同一覆盖度做 over）
+//    A = 覆盖度
 //  绘制顺序：depth 大的先画、小的后画（近的覆盖远的）。
+//  【为什么分两遍】gl_api 没有 glDrawBuffers；两个目标各画一遍，
+//    使用同一套几何与排序，保证遮蔽图与颜色 mask 的覆盖度一致。
 // =============================================================================
+
+namespace {
+// C-018：遮蔽图 / 颜色 mask 的实例（CPU 侧排序用）。
+struct occluder_inst {
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+    float rot = 0.0f;
+    float trans = 0.0f;
+    float r = 1.0f;
+    float g = 1.0f;
+    float b = 1.0f;
+    std::uint8_t depth = 0;
+    std::uint64_t image = 0;
+};
+
+struct occluder_resources {
+    gl_api::uint_t vao = 0;
+    gl_api::uint_t quad = 0;
+    gl_api::uint_t prog = 0;
+    gl_api::int_t u_light_space = -1;
+    gl_api::int_t u_rect = -1;
+    gl_api::int_t u_rot = -1;
+    gl_api::int_t u_trans = -1;
+    gl_api::int_t u_color = -1;
+    gl_api::int_t u_image = -1;
+    gl_api::int_t u_color_pass = -1;
+    bool ready = false;
+};
+
+occluder_resources g_occ;
+} // namespace
 
 void renderer::render_occluder_mask_() {
     const int mw = light::map_width;
     const int mh = light::map_height;
     ensure_render_target_(occluder_mask_, mw, mh, false);
-    bind_render_target_(occluder_mask_);
-    glDisable(GL_BLEND);
-    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
+    ensure_render_target_(occluder_color_mask_, mw, mh, false);
 
-    struct inst {
-        float x, y, w, h, rot, trans;
-        std::uint8_t depth;
-    };
-    std::vector<inst> list;
+    // 收集存活遮挡者；同时解析 image（C-018：无效图片在遮蔽图渲染时 L3）。
+    std::vector<occluder_inst> list;
     for (const auto& kv : occluder_pools_) {
         kv.second.for_each_live([&list](const light::occluder& o) {
-            list.push_back(inst{o.x, o.y, o.w, o.h, o.rot,
-                                static_cast<float>(o.transmission) / 255.0f,
-                                o.depth});
+            occluder_inst i;
+            i.x = o.x;
+            i.y = o.y;
+            i.w = o.w;
+            i.h = o.h;
+            i.rot = o.rot;
+            i.trans = static_cast<float>(o.transmission) / 255.0f;
+            i.r = static_cast<float>((o.color >> 16) & 0xFF) / 255.0f;
+            i.g = static_cast<float>((o.color >> 8) & 0xFF) / 255.0f;
+            i.b = static_cast<float>(o.color & 0xFF) / 255.0f;
+            i.depth = o.depth;
+            i.image = o.image;
+            list.push_back(i);
         });
     }
-    if (list.empty()) {
-        unbind_render_target_();
-        glEnable(GL_BLEND);
-        return;
-    }
     std::sort(list.begin(), list.end(),
-              [](const inst& a, const inst& b) { return a.depth > b.depth; });
+              [](const occluder_inst& a, const occluder_inst& b) {
+                  return a.depth > b.depth;
+              });
 
-    struct resources {
-        gl_api::uint_t vao = 0;
-        gl_api::uint_t quad = 0;
-        gl_api::uint_t inst = 0;
-        gl_api::uint_t prog = 0;
-        gl_api::int_t u_light_space = -1;
-        bool ready = false;
-    };
-    static resources r;
-    if (!r.ready) {
+    // 编译/链接（只做一次）。两遍（mask / color）共用同一程序。
+    if (!g_occ.ready) {
         const char* vs_src = R"(#version 330 core
 layout(location = 0) in vec2 a_corner;
-layout(location = 1) in vec4 a_rect;
-layout(location = 2) in float a_rot;
-layout(location = 3) in float a_trans;
+uniform vec4 u_rect;
+uniform float u_rot;
 uniform vec4 u_light_space;
+uniform float u_trans;
+uniform vec4 u_color;
+out vec2 v_uv;
 out float v_trans;
+flat out vec4 v_color;
 void main() {
-    vec2 c = a_rect.xy;
-    vec2 hs = a_rect.zw * 0.5;
+    vec2 c = u_rect.xy;
+    vec2 hs = u_rect.zw * 0.5;
     vec2 local = (a_corner * 2.0 - 1.0) * hs;
-    float rad = radians(a_rot);
+    float rad = radians(u_rot);
     float cs = cos(rad);
     float sn = sin(rad);
     vec2 p = c + vec2(local.x * cs - local.y * sn,
@@ -220,67 +256,134 @@ void main() {
     vec2 ndc = vec2((p.x - u_light_space.x) / max(u_light_space.z, 0.0001),
                     (p.y - u_light_space.y) / max(u_light_space.w, 0.0001));
     gl_Position = vec4(ndc * 2.0 - 1.0, 0.0, 1.0);
-    v_trans = a_trans;
+    v_uv = a_corner;
+    v_trans = u_trans;
+    v_color = u_color;
 }
 )";
         const char* fs_src = R"(#version 330 core
+in vec2 v_uv;
 in float v_trans;
+flat in vec4 v_color;
+uniform sampler2D u_image;
+uniform int u_color_pass;
 out vec4 frag;
-void main() { frag = vec4(1.0, 0.0, clamp(v_trans, 0.0, 1.0), 1.0); }
+void main() {
+    // C-018：覆盖度 = 图片 alpha；image=0 时绑 1×1 白纹理（alpha=1）。
+    float cov = texture(u_image, v_uv).a;
+    if (u_color_pass != 0) {
+        frag = vec4(v_color.rgb, cov);
+    } else {
+        // R=1 与 src alpha=cov 配合 blend 得到 cov = 1-(1-old)(1-new)。
+        frag = vec4(1.0, 0.0, clamp(v_trans, 0.0, 1.0), cov);
+    }
+}
 )";
-        const gl_api::uint_t vs = light_compile_stage(gl_api::vertex_shader, vs_src, "遮蔽顶点");
-        const gl_api::uint_t fs = light_compile_stage(gl_api::fragment_shader, fs_src, "遮蔽片元");
-        r.prog = light_link_stage(vs, fs);
+        const gl_api::uint_t vs =
+            light_compile_stage(gl_api::vertex_shader, vs_src, "遮蔽顶点");
+        const gl_api::uint_t fs =
+            light_compile_stage(gl_api::fragment_shader, fs_src, "遮蔽片元");
+        g_occ.prog = light_link_stage(vs, fs);
         gl_api::delete_shader(vs);
         gl_api::delete_shader(fs);
-
-        r.u_light_space = gl_api::get_uniform_location(r.prog, "u_light_space");
-
-        gl_api::gen_vertex_arrays(1, &r.vao);
-        gl_api::gen_buffers(1, &r.quad);
-        gl_api::gen_buffers(1, &r.inst);
-        gl_api::bind_vertex_array(r.vao);
-        const float quad[8] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
-        gl_api::bind_buffer(gl_api::array_buffer, r.quad);
+        g_occ.u_light_space =
+            gl_api::get_uniform_location(g_occ.prog, "u_light_space");
+        g_occ.u_rect = gl_api::get_uniform_location(g_occ.prog, "u_rect");
+        g_occ.u_rot = gl_api::get_uniform_location(g_occ.prog, "u_rot");
+        g_occ.u_trans = gl_api::get_uniform_location(g_occ.prog, "u_trans");
+        g_occ.u_color = gl_api::get_uniform_location(g_occ.prog, "u_color");
+        g_occ.u_image = gl_api::get_uniform_location(g_occ.prog, "u_image");
+        g_occ.u_color_pass =
+            gl_api::get_uniform_location(g_occ.prog, "u_color_pass");
+        gl_api::gen_vertex_arrays(1, &g_occ.vao);
+        gl_api::gen_buffers(1, &g_occ.quad);
+        gl_api::bind_vertex_array(g_occ.vao);
+        const float quad[8] = {0.0f, 0.0f, 1.0f, 0.0f,
+                               0.0f, 1.0f, 1.0f, 1.0f};
+        gl_api::bind_buffer(gl_api::array_buffer, g_occ.quad);
         gl_api::buffer_data(gl_api::array_buffer,
                             static_cast<gl_api::sizeiptr_t>(sizeof(quad)), quad,
                             gl_api::stream_draw);
-        gl_api::vertex_attrib_pointer(0, 2, GL_FLOAT, 0, 2 * sizeof(float), nullptr);
+        gl_api::vertex_attrib_pointer(0, 2, GL_FLOAT, 0, 2 * sizeof(float),
+                                      nullptr);
         gl_api::enable_vertex_attrib_array(0);
-        gl_api::bind_buffer(gl_api::array_buffer, r.inst);
-        gl_api::vertex_attrib_pointer(1, 4, GL_FLOAT, 0, sizeof(inst),
-                                      reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0)));
-        gl_api::enable_vertex_attrib_array(1);
-        gl_api::vertex_attrib_pointer(2, 1, GL_FLOAT, 0, sizeof(inst),
-                                      reinterpret_cast<const void*>(static_cast<std::uintptr_t>(4 * sizeof(float))));
-        gl_api::enable_vertex_attrib_array(2);
-        gl_api::vertex_attrib_pointer(3, 1, GL_FLOAT, 0, sizeof(inst),
-                                      reinterpret_cast<const void*>(static_cast<std::uintptr_t>(5 * sizeof(float))));
-        gl_api::enable_vertex_attrib_array(3);
-        gl_api::vertex_attrib_divisor(1, 1);
-        gl_api::vertex_attrib_divisor(2, 1);
-        gl_api::vertex_attrib_divisor(3, 1);
         gl_api::bind_vertex_array(0);
-        r.ready = true;
+        g_occ.ready = true;
     }
 
-    gl_api::bind_vertex_array(r.vao);
-    gl_api::bind_buffer(gl_api::array_buffer, r.inst);
-    gl_api::buffer_data(gl_api::array_buffer,
-                        static_cast<gl_api::sizeiptr_t>(list.size() * sizeof(inst)),
-                        list.data(), gl_api::stream_draw);
-    gl_api::use_program(r.prog);
-    if (r.u_light_space >= 0) {
-        gl_api::uniform_4f(r.u_light_space,
-                           static_cast<float>(light_space_.l),
-                           static_cast<float>(light_space_.b),
-                           static_cast<float>(light_space_.w),
-                           static_cast<float>(light_space_.h));
+    // 两遍：pass 0 = 遮蔽图，pass 1 = 颜色 mask。
+    for (int pass = 0; pass < 2; ++pass) {
+        render_target& target = (pass == 0) ? occluder_mask_
+                                            : occluder_color_mask_;
+        bind_render_target_(target);
+        glDisable(GL_BLEND);
+        if (pass == 0) {
+            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+            glClearColor(1.0f, 1.0f, 1.0f, 0.0f);
+        }
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        if (!list.empty()) {
+            glEnable(GL_BLEND);
+            gl_api::blend_func_separate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+                                        GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            gl_api::blend_equation_separate(gl_api::func_add,
+                                            gl_api::func_add);
+            gl_api::use_program(g_occ.prog);
+            gl_api::bind_vertex_array(g_occ.vao);
+            gl_api::active_texture(0x84C0);
+            if (g_occ.u_light_space >= 0) {
+                gl_api::uniform_4f(g_occ.u_light_space,
+                                   static_cast<float>(light_space_.l),
+                                   static_cast<float>(light_space_.b),
+                                   static_cast<float>(light_space_.w),
+                                   static_cast<float>(light_space_.h));
+            }
+            if (g_occ.u_image >= 0) {
+                gl_api::uniform_1i(g_occ.u_image, 0);
+            }
+            if (g_occ.u_color_pass >= 0) {
+                gl_api::uniform_1i(g_occ.u_color_pass, pass);
+            }
+            for (const occluder_inst& i : list) {
+                gl_api::uint_t tex = white_texture_;
+                if (i.image != 0) {
+                    double pw = 0.0;
+                    double ph = 0.0;
+                    if (!image_texture_(i.image, tex, pw, ph)) {
+                        // C-018：无效图片在遮蔽图渲染时 L3。
+                        error_value e;
+                        e.cls = error_class::boundary_validation;
+                        e.where = "light.occluders 的 image 图片句柄";
+                        e.got = "句柄已失效";
+                        e.want = "0 或一个仍有效的图片句柄";
+                        e.sentence = "遮挡者 image 图片句柄已失效";
+                        fail_boundary(e);
+                    }
+                }
+                gl_api::active_texture(0x84C0);
+                gl_api::bind_texture(GL_TEXTURE_2D, tex);
+                if (g_occ.u_rect >= 0) {
+                    gl_api::uniform_4f(g_occ.u_rect, i.x, i.y, i.w, i.h);
+                }
+                if (g_occ.u_rot >= 0) {
+                    gl_api::uniform_1f(g_occ.u_rot, i.rot);
+                }
+                if (g_occ.u_trans >= 0) {
+                    gl_api::uniform_1f(g_occ.u_trans, i.trans);
+                }
+                if (g_occ.u_color >= 0) {
+                    gl_api::uniform_4f(g_occ.u_color, i.r, i.g, i.b, 1.0f);
+                }
+                gl_api::draw_arrays(GL_TRIANGLE_STRIP, 0, 4);
+            }
+            gl_api::bind_vertex_array(0);
+            glDisable(GL_BLEND);
+        }
+        unbind_render_target_();
     }
-    gl_api::draw_arrays_instanced(GL_TRIANGLE_STRIP, 0, 4,
-                                  static_cast<gl_api::int_t>(list.size()));
-    gl_api::bind_vertex_array(0);
-    unbind_render_target_();
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glEnable(GL_BLEND);
 }
 
@@ -342,4 +445,5 @@ void renderer::debug_mask_selftest_() {
     occluder_pool_ids_.erase(pool);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 }
+
 } // namespace wag::draw

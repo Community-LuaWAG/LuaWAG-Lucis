@@ -291,9 +291,12 @@ renderer::light_stats_snapshot renderer::take_light_stats() noexcept {
     s.over_lights = new_over_lights_;
     s.over_fill = new_over_fill_;
     s.over_commits = new_over_commits_;
+    s.textures = frame_light_textures_;
+    s.over_textures = new_over_textures_;
     new_over_lights_ = false;
     new_over_fill_ = false;
     new_over_commits_ = false;
+    new_over_textures_ = false;
     last_light_stats_ = s;
     return s;
 }

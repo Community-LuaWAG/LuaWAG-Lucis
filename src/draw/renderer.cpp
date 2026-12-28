@@ -660,6 +660,8 @@ void renderer::begin_frame(const space::transform& transform,
     new_over_lights_ = false;
     new_over_fill_ = false;
     new_over_commits_ = false;
+    new_over_textures_ = false;
+    frame_light_textures_ = 0;
     band_mask_active_ = false;
 
  // C-021：读回次数与“本帧已提示超限”按帧清零。
@@ -3279,6 +3281,12 @@ bool renderer::image_pixel_size(std::uint64_t handle, double& out_w,
  // 两档构建都能编：无依赖档的 `image_texture_` 是返回 false 的存根。
     gl_api::uint_t tex = 0;
     return image_texture_(handle, tex, out_w, out_h);
+}
+
+bool renderer::image_alive_public(std::uint64_t handle) const noexcept {
+    double w = 0.0;
+    double h = 0.0;
+    return image_pixel_size(handle, w, h);
 }
 
 gl_api::uint_t renderer::resolve_draw_shader_() {

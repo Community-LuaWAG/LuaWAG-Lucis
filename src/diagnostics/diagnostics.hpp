@@ -187,6 +187,7 @@ struct perf_sample {
     double light_cpu_ms = 0.0;        ///< light.commit CPU 总耗时
     double light_mask_ms = 0.0;       ///< 遮蔽图 CPU 耗时
     double light_composite_ms = 0.0;  ///< 合成 CPU 耗时
+    std::uint32_t light_textures = 0; ///< C-016/C-018：本帧光贴图数（gobo + 遮挡者图片，去重）
     const light_log_entry* lights = nullptr; ///< 1 Hz 逐灯快照
     std::size_t light_count = 0;
     bool has_lights_snapshot = false;

@@ -4503,6 +4503,74 @@ light::light l_light_read(lua_State* L, int idx, light::light base,
     opt("softness", base.softness, 2.0);
     opt("falloff", base.falloff, 1.0);
 
+    // C-016：gobo 图片句柄；0 = 无。write 缺省保持；spawn 缺省 0。
+    // 【校验】只接受 0 或有效图片句柄；无效 ⇒ L3。
+    lua_getfield(L, idx, "gobo");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_isnumber(L, -1)) {
+            const char* got = luaL_typename(L, -1);
+            lua_pop(L, 1);
+            light_raise_field_type("gobo", got);
+        }
+        const double gv = lua_tonumber(L, -1);
+        lua_pop(L, 1);
+        lua_Integer graw = 0;
+        if (!exact_handle(gv, graw) || graw < 0) {
+            light_raise_field("gobo", "不是精确的非负整数句柄",
+                              "0 或一个有效图片句柄", "light 字段 gobo 不是句柄");
+        }
+        const std::uint64_t gh = static_cast<std::uint64_t>(graw);
+        if (gh != 0 &&
+            !engine_of(L).renderer().image_alive_public(gh)) {
+            light_raise_field("gobo", "图片句柄无效",
+                              "0 或一个有效图片句柄", "light 字段 gobo 无效");
+        }
+        base.gobo = gh;
+    } else {
+        lua_pop(L, 1);
+    }
+
+    // C-017：params 表（最多 8 个有限数）；write 缺省保持；spawn 缺省全 0。
+    lua_getfield(L, idx, "params");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_istable(L, -1)) {
+            const char* got = luaL_typename(L, -1);
+            lua_pop(L, 1);
+            light_raise_field_type("params", got);
+        }
+        const int n = static_cast<int>(lua_objlen(L, -1));
+        if (n > 8) {
+            lua_pop(L, 1);
+            light_raise_field("params", "多于 8 个元素",
+                              "最多 8 个有限数", "light 字段 params 超过 8 个");
+        }
+        for (int i = 0; i < 8; ++i) {
+            if (i < n) {
+                lua_rawgeti(L, -1, i + 1);
+                if (!lua_isnumber(L, -1)) {
+                    const char* got = luaL_typename(L, -1);
+                    lua_pop(L, 2);
+                    light_raise_field("params", got,
+                                      "有限数字", "light 字段 params 元素不是数字");
+                }
+                const double pv = lua_tonumber(L, -1);
+                lua_pop(L, 1);
+                if (!std::isfinite(pv) ||
+                    !std::isfinite(static_cast<float>(pv))) {
+                    lua_pop(L, 1);
+                    light_raise_field("params", "NaN/Inf/超出 float",
+                                      "有限数字", "light 字段 params 元素必须有限");
+                }
+                base.params[i] = static_cast<float>(pv);
+            } else {
+                base.params[i] = 0.0f;
+            }
+        }
+        lua_pop(L, 1);
+    } else {
+        lua_pop(L, 1);
+    }
+
     return base;
 }
 
@@ -4943,6 +5011,9 @@ int l_light_stats(lua_State* L) {
     lua_setfield(L, -2, "commits");
     lua_pushnumber(L, static_cast<lua_Number>(r.light_fill_ratio_now()));
     lua_setfield(L, -2, "fill_ratio");
+    // C-016/C-018：本帧光贴图数（gobo + 遮挡者图片，去重）。
+    lua_pushinteger(L, static_cast<lua_Integer>(r.last_light_stats().textures));
+    lua_setfield(L, -2, "textures");
     // C-005：池占用与峰值另报。
     lua_pushinteger(L, static_cast<lua_Integer>(r.light_pool().alive_count()));
     lua_setfield(L, -2, "pool_alive");
@@ -4966,28 +5037,108 @@ int l_light_occluders_new(lua_State* L) {
     return 0;
 }
 
-light::occluder l_light_read_occluder(lua_State* L, int idx) {
-    light::occluder o;
-    o.x = static_cast<float>(l_light_num(L, idx, "x"));
-    o.y = static_cast<float>(l_light_num(L, idx, "y"));
-    o.w = static_cast<float>(l_light_num(L, idx, "w"));
-    o.h = static_cast<float>(l_light_num(L, idx, "h"));
-    o.rot = static_cast<float>(l_light_opt_num(L, idx, "rot", 0.0));
-    const double depth = l_light_opt_num(L, idx, "depth", 128.0);
-    const double trans = l_light_opt_num(L, idx, "transmission", 0.0);
-    if (depth < 0.0 || depth > 255.0) {
-        light_raise_field_range("depth", depth, "0..255");
+/// 把 Lua 表读成一个遮挡者（C-018：spawn 全量 / write 部分更新）。
+///
+/// 【full=true（spawn）】x/y/w/h 必填；rot 缺省 0；depth 缺省 128；
+///   transmission 缺省 0；color 缺省白；image 缺省 0。
+/// 【full=false（write）】缺省字段保持 base 里的旧值；表里出现的字段覆盖。
+/// 【校验】depth / transmission 0..255；color 0..2^32-1；image 只接受 0
+///   或有效图片句柄；无效 ⇒ L3。
+light::occluder l_light_read_occluder(lua_State* L, int idx,
+                                      light::occluder base, bool full) {
+    light::occluder o = base;
+    auto read_opt = [&](const char* name, double& out) -> bool {
+        return read_light_num(L, idx, name, out);
+    };
+    double v = 0.0;
+    if (read_opt("x", v)) {
+        o.x = static_cast<float>(v);
+    } else if (full) {
+        light_raise_field_missing("x");
     }
-    if (trans < 0.0 || trans > 255.0) {
-        light_raise_field_range("transmission", trans, "0..255");
+    if (read_opt("y", v)) {
+        o.y = static_cast<float>(v);
+    } else if (full) {
+        light_raise_field_missing("y");
     }
-    o.depth = static_cast<std::uint8_t>(depth);
-    o.transmission = static_cast<std::uint8_t>(trans);
+    if (read_opt("w", v)) {
+        o.w = static_cast<float>(v);
+    } else if (full) {
+        light_raise_field_missing("w");
+    }
+    if (read_opt("h", v)) {
+        o.h = static_cast<float>(v);
+    } else if (full) {
+        light_raise_field_missing("h");
+    }
+    if (read_opt("rot", v)) {
+        o.rot = static_cast<float>(v);
+    } else if (full) {
+        o.rot = 0.0f;
+    }
+    if (read_opt("depth", v)) {
+        if (v < 0.0 || v > 255.0) {
+            light_raise_field_range("depth", v, "0..255");
+        }
+        o.depth = static_cast<std::uint8_t>(v);
+    } else if (full) {
+        o.depth = 128;
+    }
+    if (read_opt("transmission", v)) {
+        if (v < 0.0 || v > 255.0) {
+            light_raise_field_range("transmission", v, "0..255");
+        }
+        o.transmission = static_cast<std::uint8_t>(v);
+    } else if (full) {
+        o.transmission = 0;
+    }
+    // C-018：color 字段（0xAARRGGBB，只用 RGB，A 忽略）；默认白。
+    lua_getfield(L, idx, "color");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_isnumber(L, -1)) {
+            const char* got = luaL_typename(L, -1);
+            lua_pop(L, 1);
+            light_raise_field_type("color", got);
+        }
+        const double cv = lua_tonumber(L, -1);
+        lua_pop(L, 1);
+        if (!(cv >= 0.0) || cv > 4294967295.0) {
+            light_raise_field_range("color", cv, "0..4294967295（0xAARRGGBB）");
+        }
+        o.color = static_cast<std::uint32_t>(cv);
+    } else {
+        lua_pop(L, 1);
+        if (full) {
+            o.color = 0xFFFFFFFFu;
+        }
+    }
     lua_getfield(L, idx, "image");
-    if (lua_isnumber(L, -1)) {
-        o.image = static_cast<std::uint64_t>(lua_tonumber(L, -1));
+    if (!lua_isnil(L, -1)) {
+        if (!lua_isnumber(L, -1)) {
+            const char* got = luaL_typename(L, -1);
+            lua_pop(L, 1);
+            light_raise("light.occluders 的 image", got,
+                        "0 或一个有效图片句柄", "遮挡者 image 不是数字");
+        }
+        const double iv = lua_tonumber(L, -1);
+        lua_pop(L, 1);
+        lua_Integer iraw = 0;
+        if (!exact_handle(iv, iraw) || iraw < 0) {
+            light_raise("light.occluders 的 image", "不是精确句柄",
+                        "0 或一个有效图片句柄", "遮挡者 image 不是句柄");
+        }
+        const std::uint64_t ih = static_cast<std::uint64_t>(iraw);
+        if (ih != 0 && !engine_of(L).renderer().image_alive_public(ih)) {
+            light_raise("light.occluders 的 image", "图片句柄无效",
+                        "0 或一个有效图片句柄", "遮挡者 image 无效");
+        }
+        o.image = ih;
+    } else {
+        lua_pop(L, 1);
+        if (full) {
+            o.image = 0;
+        }
     }
-    lua_pop(L, 1);
     return o;
 }
 
@@ -5000,7 +5151,7 @@ int l_light_occluders_spawn(lua_State* L) {
         light_raise_not_table(L, 2, "light.occluders.spawn 的定义");
     }
     const char* name = lua_tostring(L, 1);
-    const light::occluder o = l_light_read_occluder(L, 2);
+    const light::occluder o = l_light_read_occluder(L, 2, light::occluder{}, true);
     const std::uint64_t h = engine_of(L).renderer().light_occluders_spawn(name, o);
     if (h == 0) {
         light_raise("light.occluders.spawn 的 name", name,
@@ -5017,7 +5168,32 @@ int l_light_occluders_write(lua_State* L) {
         light_raise_not_table(L, 2, "light.occluders.write 的定义");
     }
     const std::uint64_t h = static_cast<std::uint64_t>(raw);
-    const light::occluder o = l_light_read_occluder(L, 2);
+    // C-018：write 改部分更新（与 C-002 的光池 write 对齐）：缺省字段保持。
+    // 先按旧值拷贝，再让解析只覆盖表里出现的字段。
+    // 【为什么不直接让池做部分更新】池只接受完整 occluder（与 light_pool 同规）；
+    // 部分更新在 Lua 边界做，池不需要知道哪些字段可省略。
+    light::occluder o;
+    {
+        const std::uint64_t index = h & 0x7FFFu;
+        const std::uint64_t pool = (h >> 15) & 0xFFFu;
+        const std::uint64_t gen = h >> 27;
+        for (const auto& kv : engine_of(L).renderer().occluder_pools_view()) {
+            const auto id_it =
+                engine_of(L).renderer().occluder_pool_ids_view().find(kv.first);
+            if (id_it == engine_of(L).renderer().occluder_pool_ids_view().end() ||
+                static_cast<std::uint64_t>(id_it->second) != pool) {
+                continue;
+            }
+            const light::occluder& old =
+                kv.second.at(static_cast<std::uint32_t>(index));
+            if (old.alive && old.gen == gen) {
+                o = old;
+            }
+            break;
+        }
+    }
+    // 解析覆盖：l_light_read_occluder 的 write 版本用旧值作为缺省。
+    o = l_light_read_occluder(L, 2, o, false);
     if (!engine_of(L).renderer().light_occluders_write(h, o)) {
         light_raise("light.occluders.write 的 handle", "句柄已失效",
                     "一个仍存活的遮挡者句柄", "遮挡者句柄已失效");

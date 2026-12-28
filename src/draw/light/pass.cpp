@@ -130,6 +130,10 @@ struct light_gl_state {
     gl_api::int_t u_katakoruphos = -1;
     gl_api::int_t u_katakoruphos_size = -1;
     gl_api::int_t u_katakoruphos_uv = -1;
+ // C-016：每灯 gobo 贴图（unit 2）；旧 v1 shader 不声明就忽略。
+    gl_api::int_t u_gobo = -1;
+    // C-018：遮挡者颜色 mask（unit 4）；旧 shader 不声明就忽略。
+    gl_api::int_t u_mask_color = -1;
     gl_api::uint_t vao = 0;
     gl_api::uint_t quad = 0;
     gl_api::uint_t inst = 0;
@@ -205,6 +209,9 @@ bool renderer::light_load_shader(const std::string& dir, std::string& err) {
         gl_api::get_uniform_location(prog, "u_katakoruphos_size");
     g_light.u_katakoruphos_uv =
         gl_api::get_uniform_location(prog, "u_katakoruphos_uv");
+    // C-016/C-018：v2 的 gobo 与颜色 mask；旧 v1 shader 未声明 ⇒ -1。
+    g_light.u_gobo = gl_api::get_uniform_location(prog, "u_gobo");
+    g_light.u_mask_color = gl_api::get_uniform_location(prog, "u_mask_color");
     light_shader_dir_ = dir;
     light_prog_dirty_ = false;
     log::record("light", log::format("光 shader 已加载", dir));
@@ -253,27 +260,37 @@ void renderer::render_light_pass_() {
         gl_api::enable_vertex_attrib_array(0);
         gl_api::bind_buffer(gl_api::array_buffer, g_light.inst);
         const auto base = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0));
-        gl_api::vertex_attrib_pointer(1, 2, GL_FLOAT, 0, 14 * sizeof(float), base);
-        gl_api::vertex_attrib_pointer(2, 2, GL_FLOAT, 0, 14 * sizeof(float),
+        gl_api::vertex_attrib_pointer(1, 2, GL_FLOAT, 0, 22 * sizeof(float), base);
+        gl_api::vertex_attrib_pointer(2, 2, GL_FLOAT, 0, 22 * sizeof(float),
                                       reinterpret_cast<const void*>(static_cast<std::uintptr_t>(2 * sizeof(float))));
-        gl_api::vertex_attrib_pointer(3, 4, GL_FLOAT, 0, 14 * sizeof(float),
+        gl_api::vertex_attrib_pointer(3, 4, GL_FLOAT, 0, 22 * sizeof(float),
                                       reinterpret_cast<const void*>(static_cast<std::uintptr_t>(4 * sizeof(float))));
-        gl_api::vertex_attrib_pointer(4, 1, GL_FLOAT, 0, 14 * sizeof(float),
+        gl_api::vertex_attrib_pointer(4, 1, GL_FLOAT, 0, 22 * sizeof(float),
                                       reinterpret_cast<const void*>(static_cast<std::uintptr_t>(8 * sizeof(float))));
-        gl_api::vertex_attrib_pointer(5, 2, GL_FLOAT, 0, 14 * sizeof(float),
+        gl_api::vertex_attrib_pointer(5, 2, GL_FLOAT, 0, 22 * sizeof(float),
                                       reinterpret_cast<const void*>(static_cast<std::uintptr_t>(9 * sizeof(float))));
-        gl_api::vertex_attrib_pointer(6, 2, GL_FLOAT, 0, 14 * sizeof(float),
+        gl_api::vertex_attrib_pointer(6, 2, GL_FLOAT, 0, 22 * sizeof(float),
                                       reinterpret_cast<const void*>(static_cast<std::uintptr_t>(11 * sizeof(float))));
-        gl_api::vertex_attrib_pointer(7, 1, GL_FLOAT, 0, 14 * sizeof(float),
+        gl_api::vertex_attrib_pointer(7, 1, GL_FLOAT, 0, 22 * sizeof(float),
                                       reinterpret_cast<const void*>(static_cast<std::uintptr_t>(13 * sizeof(float))));
         for (gl_api::uint_t a = 1; a <= 7; ++a) {
+            gl_api::enable_vertex_attrib_array(a);
+            gl_api::vertex_attrib_divisor(a, 1);
+        }
+        // C-017：a_params0 / a_params1（location 8、9），各 vec4。
+        // 旧 v1 shader 不声明 location 8/9 时，启用这两个属性不会影响它
+        // （未声明的属性位置被忽略）；v2 shader 用它们读每灯参数。
+        gl_api::vertex_attrib_pointer(8, 4, GL_FLOAT, 0, 22 * sizeof(float),
+                                      reinterpret_cast<const void*>(static_cast<std::uintptr_t>(14 * sizeof(float))));
+        gl_api::vertex_attrib_pointer(9, 4, GL_FLOAT, 0, 22 * sizeof(float),
+                                      reinterpret_cast<const void*>(static_cast<std::uintptr_t>(18 * sizeof(float))));
+        for (gl_api::uint_t a = 8; a <= 9; ++a) {
             gl_api::enable_vertex_attrib_array(a);
             gl_api::vertex_attrib_divisor(a, 1);
         }
         gl_api::bind_vertex_array(0);
         g_light.inst_ready = true;
     }
-
     std::uint64_t fill = 0;
     for (const light::light& l : lights_) {
         const double r = (l.radius > 0.0f) ? (static_cast<double>(l.radius) * 0.5)
@@ -300,32 +317,8 @@ void renderer::render_light_pass_() {
         }
     }
 
-    std::vector<float> data;
-    data.reserve(lights_.size() * 14);
-    for (const light::light& l : lights_) {
-        const float r = (l.radius > 0.0f) ? l.radius
-                                          : ((l.width > 0.0f) ? l.width : 1.0f);
-        data.push_back(l.x);
-        data.push_back(l.y);
-        data.push_back(r * 2.0f);
-        data.push_back(r * 2.0f);
-        data.push_back(static_cast<float>((l.color >> 16) & 0xFF) / 255.0f);
-        data.push_back(static_cast<float>((l.color >> 8) & 0xFF) / 255.0f);
-        data.push_back(static_cast<float>(l.color & 0xFF) / 255.0f);
-        data.push_back(static_cast<float>((l.color >> 24) & 0xFF) / 255.0f);
-        data.push_back(l.intensity);
-        data.push_back(l.angle);
-        data.push_back(l.spread);
-        data.push_back(l.softness);
-        data.push_back(l.falloff);
-        data.push_back((l.r == light::reach::self_only) ? 10.0f : 0.0f);
-    }
-
     gl_api::bind_vertex_array(g_light.vao);
     gl_api::bind_buffer(gl_api::array_buffer, g_light.inst);
-    gl_api::buffer_data(gl_api::array_buffer,
-                        static_cast<gl_api::sizeiptr_t>(data.size() * sizeof(float)),
-                        data.data(), gl_api::stream_draw);
     gl_api::use_program(g_light.prog);
 
     gl_api::active_texture(0x84C0);
@@ -341,6 +334,11 @@ void renderer::render_light_pass_() {
     gl_api::bind_texture(GL_TEXTURE_2D, (katakoruphos_.tex != 0)
                                               ? katakoruphos_.tex
                                               : default_kathetos_texture_);
+    // C-018：4 号单元是遮挡者颜色 mask（RGB=颜色、A=覆盖度）。
+    gl_api::active_texture(0x84C4);
+    gl_api::bind_texture(GL_TEXTURE_2D, (occluder_color_mask_.tex != 0)
+                                              ? occluder_color_mask_.tex
+                                              : white_texture_);
     gl_api::active_texture(0x84C0);
     if (g_light.u_mask >= 0) {
         gl_api::uniform_1i(g_light.u_mask, 0);
@@ -361,6 +359,10 @@ void renderer::render_light_pass_() {
     }
     if (g_light.u_katakoruphos_uv >= 0) {
         gl_api::uniform_4f(g_light.u_katakoruphos_uv, 1.0f, 1.0f, 0.0f, 0.0f);
+    }
+    // C-018：u_mask_color 固定读 unit 4；旧 v1 shader 不声明 ⇒ -1。
+    if (g_light.u_mask_color >= 0) {
+        gl_api::uniform_1i(g_light.u_mask_color, 4);
     }
     if (g_light.u_mask_size >= 0) {
         gl_api::uniform_2f(g_light.u_mask_size,
@@ -389,13 +391,131 @@ void renderer::render_light_pass_() {
                               -1.0f, -1.0f, 1.0f};
         gl_api::uniform_matrix_3fv(g_light.u_pixel_to_ndc, 1, 0, mat);
     }
+    // C-016：按 gobo 纹理分批。同纹理同批；无 gobo 用白纹理（采样得到 1）。
+    // 【为什么分批】实例属性里没有纹理槽；同一 draw call 只能绑一张 u_gobo。
+    // 契约要求“按 gobo 纹理分批；同纹理同批”。
+    // 【预算】本帧 gobo 纹理 + 遮挡者图片纹理合并计数；>64 ⇒ L2 一次。
+    struct gobo_batch {
+        gl_api::uint_t tex = 0;
+        std::vector<std::size_t> indices;
+    };
+    std::vector<gobo_batch> batches;
+    std::vector<gl_api::uint_t> frame_textures;
+    for (std::size_t i = 0; i < lights_.size(); ++i) {
+        const light::light& l = lights_[i];
+        gl_api::uint_t tex = white_texture_;
+        if (l.gobo != 0) {
+            gl_api::uint_t t = 0;
+            double pw = 0.0;
+            double ph = 0.0;
+            if (!image_texture_(l.gobo, t, pw, ph)) {
+                // C-016：图片在 spawn/write 后失效（卸载/同名覆盖）⇒ commit 时 L3。
+                error_value e;
+                e.cls = error_class::boundary_validation;
+                e.where = "light.commit 的 gobo 图片句柄";
+                e.got = "句柄已失效";
+                e.want = "一个仍有效的图片句柄，或 0（无 gobo）";
+                e.sentence = "光的 gobo 图片句柄已失效";
+                fail_boundary(e);
+            }
+            tex = t;
+            frame_textures.push_back(t);
+        }
+        bool found = false;
+        for (gobo_batch& b : batches) {
+            if (b.tex == tex) {
+                b.indices.push_back(i);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            gobo_batch b;
+            b.tex = tex;
+            b.indices.push_back(i);
+            batches.push_back(std::move(b));
+        }
+    }
+    // C-016：纹理预算合并（gobo + 遮挡者图片纹理）。遮挡者图片在 C-018
+    // 进入遮蔽图，也计入同一份预算；按纹理去重。
+    for (const auto& kv : occluder_pools_) {
+        kv.second.for_each_live([&frame_textures, this](const light::occluder& o) {
+            if (o.image == 0) {
+                return;
+            }
+            gl_api::uint_t t = 0;
+            double pw = 0.0;
+            double ph = 0.0;
+            if (image_texture_(o.image, t, pw, ph)) {
+                frame_textures.push_back(t);
+            }
+        });
+    }
+    {
+        std::sort(frame_textures.begin(), frame_textures.end());
+        frame_textures.erase(std::unique(frame_textures.begin(),
+                                         frame_textures.end()),
+                             frame_textures.end());
+        const std::size_t ntex = frame_textures.size();
+        frame_light_textures_ = static_cast<std::uint32_t>(ntex);
+        if (ntex > 64 && !warned_textures_) {
+            warned_textures_ = true;
+            new_over_textures_ = true;
+            log::warn("light", log::format(
+                "每帧光贴图数超过 64",
+                "本帧 " + std::to_string(ntex) + " 张（gobo + 遮挡者图片）"));
+        }
+    }
+
     // 多盏灯先加进光图，再统一合成。
     // 如果这里关着混合，后画的灯会直接覆盖前一盏，
     // 光斑交叠处就会出现一条硬边。
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE);
-    gl_api::draw_arrays_instanced(GL_TRIANGLE_STRIP, 0, 4,
-                                  static_cast<gl_api::int_t>(lights_.size()));
+    // C-016：按 gobo 纹理分批；每批只绑一次 u_gobo（unit 2）。
+    // 旧 v1 shader 没有 u_gobo（location=-1）时跳过 uniform，行为不变。
+    for (const gobo_batch& b : batches) {
+        gl_api::active_texture(0x84C2);
+        gl_api::bind_texture(GL_TEXTURE_2D, b.tex);
+        gl_api::active_texture(0x84C0);
+        if (g_light.u_gobo >= 0) {
+            gl_api::uniform_1i(g_light.u_gobo, 2);
+        }
+        // 把本批实例写入实例缓冲的对应区间，再画本批数量。
+        // 这里用整块数据 + 偏移的方式：先在 CPU 侧按批重排。
+        std::vector<float> batch_data;
+        batch_data.reserve(b.indices.size() * 22);
+        for (const std::size_t idx : b.indices) {
+            const light::light& l = lights_[idx];
+            const float r = (l.radius > 0.0f) ? l.radius
+                                              : ((l.width > 0.0f) ? l.width : 1.0f);
+            batch_data.push_back(l.x);
+            batch_data.push_back(l.y);
+            batch_data.push_back(r * 2.0f);
+            batch_data.push_back(r * 2.0f);
+            batch_data.push_back(static_cast<float>((l.color >> 16) & 0xFF) / 255.0f);
+            batch_data.push_back(static_cast<float>((l.color >> 8) & 0xFF) / 255.0f);
+            batch_data.push_back(static_cast<float>(l.color & 0xFF) / 255.0f);
+            batch_data.push_back(static_cast<float>((l.color >> 24) & 0xFF) / 255.0f);
+            batch_data.push_back(l.intensity);
+            batch_data.push_back(l.angle);
+            batch_data.push_back(l.spread);
+            batch_data.push_back(l.softness);
+            batch_data.push_back(l.falloff);
+            batch_data.push_back((l.r == light::reach::self_only) ? 10.0f : 0.0f);
+            for (int k = 0; k < 8; ++k) {
+                batch_data.push_back(l.params[k]);
+            }
+        }
+        gl_api::bind_buffer(gl_api::array_buffer, g_light.inst);
+        gl_api::buffer_data(gl_api::array_buffer,
+                            static_cast<gl_api::sizeiptr_t>(batch_data.size() *
+                                                            sizeof(float)),
+                            batch_data.data(), gl_api::stream_draw);
+        gl_api::draw_arrays_instanced(
+            GL_TRIANGLE_STRIP, 0, 4,
+            static_cast<gl_api::int_t>(b.indices.size()));
+    }
     glDisable(GL_BLEND);
     gl_api::bind_vertex_array(0);
     unbind_render_target_();

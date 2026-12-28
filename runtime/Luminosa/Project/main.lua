@@ -707,6 +707,77 @@ function GameInit()
         blend = "AddNoAlpha",
     }
 
+    -- C-016/C-017：gobo 与 params 字段的入口校验。
+    -- 有效 gobo 句柄：加载 gobo_checker.png 并 spawn 一盏带 gobo 的光。
+    local ok_img, gobo_img = pcall(wag.image.load_from_file,
+        "gobo_checker", ASSET_DIR .. "/gobo_checker.png")
+    check(ok_img == true and gobo_img ~= nil and gobo_img ~= 0,
+          "C-016：加载 gobo 图片成功")
+    local g_light = wag.light.spawn {
+        kind = "point", x = 0.0, y = 0.0, radius = 50.0,
+        color = 0xFFFFFFFF, intensity = 1.0, layer = 0,
+        reach = "below", depth = 0, gobo = gobo_img,
+    }
+    check(g_light ~= nil and g_light ~= 0, "C-016：spawn 带 gobo 的光成功")
+    check(wag.light.alive(g_light) == true, "C-016：带 gobo 的光存活")
+    check(pcall(wag.light.spawn, {
+        kind = "point", x = 0.0, y = 0.0, radius = 50.0,
+        color = 0xFFFFFFFF, intensity = 1.0, layer = 0,
+        reach = "below", depth = 0, gobo = 123456789,
+    }) == false, "C-016：无效 gobo 句柄 ⇒ L3")
+    wag.light.write(g_light, { gobo = 0 })
+    check(wag.light.alive(g_light) == true, "C-016：write 清除 gobo 成功")
+    wag.light.kill(g_light)
+
+    -- C-017：params 最多 8 个；多于 8 / 非数字 / 非有限 ⇒ L3。
+    local p_light = wag.light.spawn {
+        kind = "point", x = 0.0, y = 0.0, radius = 50.0,
+        color = 0xFFFFFFFF, intensity = 1.0, layer = 0,
+        reach = "below", depth = 0,
+        params = { 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 },
+    }
+    check(p_light ~= nil and p_light ~= 0, "C-017：spawn 带 8 个 params 的光成功")
+    check(pcall(wag.light.spawn, {
+        kind = "point", x = 0.0, y = 0.0, radius = 50.0,
+        color = 0xFFFFFFFF, intensity = 1.0, layer = 0,
+        reach = "below", depth = 0,
+        params = { 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0 },
+    }) == false, "C-017：多于 8 个 params ⇒ L3")
+    check(pcall(wag.light.spawn, {
+        kind = "point", x = 0.0, y = 0.0, radius = 50.0,
+        color = 0xFFFFFFFF, intensity = 1.0, layer = 0,
+        reach = "below", depth = 0,
+        params = { 1.0, "x" },
+    }) == false, "C-017：params 非数字 ⇒ L3")
+    wag.light.write(p_light, { params = { 0.5 } })
+    check(wag.light.alive(p_light) == true, "C-017：write params 成功")
+    wag.light.kill(p_light)
+
+    -- C-018：遮挡者 color 字段；默认白；无效 image ⇒ L3；write 部分更新。
+    local ok_pool = pcall(wag.light.occluders.new, "c018_pool")
+    check(ok_pool == true, "C-018：建遮挡者池成功")
+    local occ = wag.light.occluders.spawn("c018_pool", {
+        x = 0.0, y = 0.0, w = 40.0, h = 40.0,
+        rot = 0.0, depth = 100, transmission = 0,
+        color = 0xFFFF0000,
+    })
+    check(occ ~= nil and occ ~= 0, "C-018：spawn 带颜色遮挡者成功")
+    check(pcall(wag.light.occluders.spawn, "c018_pool", {
+        x = 0.0, y = 0.0, w = 40.0, h = 40.0,
+        rot = 0.0, depth = 100, transmission = 0,
+        color = 0x1FFFFFFFF,
+    }) == false, "C-018：color 越界 ⇒ L3")
+    check(pcall(wag.light.occluders.spawn, "c018_pool", {
+        x = 0.0, y = 0.0, w = 40.0, h = 40.0,
+        rot = 0.0, depth = 100, transmission = 0,
+        image = 123456789,
+    }) == false, "C-018：无效 image 句柄 ⇒ L3")
+    wag.light.occluders.write(occ, { x = 10.0 })
+    check(wag.light.occluders.alive(occ) == true,
+          "C-018：write 部分更新成功（只改 x）")
+    wag.light.occluders.kill(occ)
+    check(wag.light.occluders.alive(occ) == false, "C-018：kill 遮挡者成功")
+
     -- 让测试在 120 帧后退出，避免无限运行。
     M.started_at = os.clock()
 end

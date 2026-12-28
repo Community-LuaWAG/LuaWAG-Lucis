@@ -50,6 +50,20 @@ struct light {
     float spread = 0.0f;    ///< 锥角（度）
     float softness = 2.0f;  ///< 可选
     float falloff = 1.0f;   ///< 可选
+
+    /// C-016：每灯贴图（gobo）句柄；0 = 无 gobo。
+    /// 【整张图】不设帧字段；带帧表的图也整张采样。
+    /// 【语义】RGB/A 由光 shader 解释；引擎不解释。
+    /// 【生命周期】spawn 可选；write 部分更新；write 里 gobo=0 清除。
+    /// 【校验】spawn/write 时只接受 0 或有效图片句柄（Lua 层查）；之后图片
+    ///   被卸载 / 同名覆盖 ⇒ 该光在 commit 时 L3。
+    std::uint64_t gobo = 0;
+
+    /// C-017：通用每灯参数（最多 8 个有限数）。
+    /// 【语义】引擎不解释任何一位；由光 shader 通过 a_params0 / a_params1 读取。
+    /// 【spawn】可选，缺省全 0；【write】带 params 则整体替换，缺省保持。
+    /// 【校验】多于 8 个、非数字、非有限 ⇒ L3（Lua 层）。
+    float params[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 } // namespace wag::light

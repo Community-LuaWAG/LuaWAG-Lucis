@@ -25,6 +25,10 @@ struct occluder {
     float rot = 0.0f;          ///< 旋转（度，逆时针，绕中心）
     std::uint8_t depth = 0;    ///< 0–255（越小越"近"？见下）
     std::uint8_t transmission = 0; ///< 0=全挡，255=全透
+    /// C-018：遮挡者颜色（0xAARRGGBB；只用 RGB，A 忽略）；默认白。
+    /// 【用途】独立 color mask 的 RGB；光 shader 用 u_mask_color（unit 4）读。
+    /// 【引擎不做颜色乘法】shader 自己决定怎么乘进光。
+    std::uint32_t color = 0xFFFFFFFFu;
     std::uint32_t gen = 1;     ///< 代数
     bool alive = false;        ///< 存活
 };

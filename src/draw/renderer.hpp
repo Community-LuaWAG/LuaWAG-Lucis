@@ -776,6 +776,15 @@ public:
     [[nodiscard]] bool light_has_occluder_pools() const noexcept {
         return !occluder_pools_.empty();
     }
+    /// C-018：遮挡者池与池 id 的只读视图（Lua write 部分更新读取旧值用）。
+    [[nodiscard]] const std::map<std::string, light::occluder_pool>&
+    occluder_pools_view() const noexcept {
+        return occluder_pools_;
+    }
+    [[nodiscard]] const std::map<std::string, int>&
+    occluder_pool_ids_view() const noexcept {
+        return occluder_pool_ids_;
+    }
 
     /// C-022：CPU 几何查询——从 from 到 to 的线段被哪个遮挡者挡住。
     ///
@@ -804,6 +813,8 @@ public:
         bool over_lights = false;      ///< 本帧跨过 >256（C-005：按提交总数）
         bool over_fill = false;        ///< 本帧跨过 >32×
         bool over_commits = false;     ///< 本帧跨过 >8
+        std::uint32_t textures = 0;    ///< C-016/C-018：本帧光贴图数（gobo + 遮挡者图片，去重）
+        bool over_textures = false;    ///< 本帧跨过 >64（C-016）
     };
     [[nodiscard]] light_stats_snapshot take_light_stats() noexcept;
     [[nodiscard]] const light_stats_snapshot& last_light_stats() const noexcept { return last_light_stats_; }
@@ -990,6 +1001,9 @@ public:
  /// （`draw_vertices` / `draw_mesh` 拿它当"使用"，所以那边报错。）
     [[nodiscard]] bool image_pixel_size(std::uint64_t handle, double& out_w,
                                         double& out_h) const;
+    /// C-016/C-018：图片句柄是否仍可用（查询语义；失效返回 false，不报错）。
+    /// 与 image_pixel_size 同一套判活规则；给 gobo / 遮挡者 image 的入口校验用。
+    [[nodiscard]] bool image_alive_public(std::uint64_t handle) const noexcept;
 
  /// 给一张图片挂**帧表**（：图像组 = 带帧表的图片）。
  ///
@@ -1497,6 +1511,11 @@ private:
  /// 遮蔽图（D1：RGBA8、半分辨率；遮挡者池每帧画进来）
     render_target occluder_mask_;
 
+ /// C-018：遮挡者颜色 mask（RGBA8、半分辨率；RGB=颜色、A=覆盖度）
+ /// 与遮蔽图分开存：transmission 在遮蔽图 B，颜色在独立 mask；光 shader
+ /// 用 u_mask_color（unit 4）读。无颜色时清成白/无覆盖。
+    render_target occluder_color_mask_;
+
  /// 光图（RGBA16F、半分辨率；光通道画进来，合成时上采样）
     render_target light_map_;
 
@@ -1573,6 +1592,10 @@ private:
     bool new_over_lights_ = false;
     bool new_over_fill_ = false;
     bool new_over_commits_ = false;
+    // C-016/C-018：本帧光贴图（gobo + 遮挡者图片，去重）计数与 >64 标记。
+    std::uint32_t frame_light_textures_ = 0;
+    bool warned_textures_ = false;
+    bool new_over_textures_ = false;
     // C-021：本帧 light.read 次数与“超 64 已警告”标记（begin_frame 清零）。
     // 【为什么单独一组】64 是读回频率上限，不是填充/提交预算；两者互不替代。
     std::uint32_t frame_light_reads_ = 0;

@@ -209,6 +209,8 @@ struct occluder_inst {
     float b = 1.0f;
     std::uint8_t depth = 0;
     std::uint64_t image = 0;
+    /// C-018：解析后的纹理；在绑定任何 GL 状态前完成校验与解析。
+    gl_api::uint_t tex = 0;
 };
 
 struct occluder_resources {
@@ -231,10 +233,8 @@ occluder_resources g_occ;
 void renderer::render_occluder_mask_() {
     const int mw = light::map_width;
     const int mh = light::map_height;
-    ensure_render_target_(occluder_mask_, mw, mh, false);
-    ensure_render_target_(occluder_color_mask_, mw, mh, false);
 
-    // 收集存活遮挡者；同时解析 image（C-018：无效图片在遮蔽图渲染时 L3）。
+    // 收集存活遮挡者（C-018：无效图片在遮蔽图渲染时 L3）。
     std::vector<occluder_inst> list;
     for (const auto& kv : occluder_pools_) {
         kv.second.for_each_live([&list](const light::occluder& o) {
@@ -253,10 +253,32 @@ void renderer::render_occluder_mask_() {
             list.push_back(i);
         });
     }
+    // 【为什么先校验再绑目标】fail_boundary 会 longjmp 回脚本，C++ 析构不执行。
+    //   若在这里之后才校验，FBO / 混合状态会留在离屏目标上，脚本后续绘制会
+    //   落错地方。因此所有 image 句柄在 ensure/bind 之前解析完。
+    for (occluder_inst& i : list) {
+        i.tex = white_texture_;
+        if (i.image != 0) {
+            double pw = 0.0;
+            double ph = 0.0;
+            if (!image_texture_(i.image, i.tex, pw, ph)) {
+                error_value e;
+                e.cls = error_class::boundary_validation;
+                e.where = "light.occluders 的 image 图片句柄";
+                e.got = "句柄已失效";
+                e.want = "0 或一个仍有效的图片句柄";
+                e.sentence = "遮挡者 image 图片句柄已失效";
+                fail_boundary(e);
+            }
+        }
+    }
     std::sort(list.begin(), list.end(),
               [](const occluder_inst& a, const occluder_inst& b) {
                   return a.depth > b.depth;
               });
+
+    ensure_render_target_(occluder_mask_, mw, mh, false);
+    ensure_render_target_(occluder_color_mask_, mw, mh, false);
 
     // 编译/链接（只做一次）。两遍（mask / color）共用同一程序。
     if (!g_occ.ready) {
@@ -383,23 +405,8 @@ void main() {
                 gl_api::uniform_1i(g_occ.u_color_pass, pass);
             }
             for (const occluder_inst& i : list) {
-                gl_api::uint_t tex = white_texture_;
-                if (i.image != 0) {
-                    double pw = 0.0;
-                    double ph = 0.0;
-                    if (!image_texture_(i.image, tex, pw, ph)) {
-                        // C-018：无效图片在遮蔽图渲染时 L3。
-                        error_value e;
-                        e.cls = error_class::boundary_validation;
-                        e.where = "light.occluders 的 image 图片句柄";
-                        e.got = "句柄已失效";
-                        e.want = "0 或一个仍有效的图片句柄";
-                        e.sentence = "遮挡者 image 图片句柄已失效";
-                        fail_boundary(e);
-                    }
-                }
                 gl_api::active_texture(0x84C0);
-                gl_api::bind_texture(GL_TEXTURE_2D, tex);
+                gl_api::bind_texture(GL_TEXTURE_2D, i.tex);
                 if (g_occ.u_rect >= 0) {
                     gl_api::uniform_4f(g_occ.u_rect, i.x, i.y, i.w, i.h);
                 }

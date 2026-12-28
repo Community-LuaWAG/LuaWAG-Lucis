@@ -1910,6 +1910,9 @@ private:
     /// 【时机】每次有光的光通道末尾；没有合成 shader ⇒ L3（fail_boundary）。
     void render_light_composite_();
 
+    /// C-015：缺合成 shader 的统一 L3 抛错点（光通道开头预检与合成 pass 共用）。
+    [[noreturn]] void light_fail_missing_composite_() const;
+
     /// C-015：销毁合成 shader 的 GPU 资源（热重载 / 卸载用）。
     void light_destroy_composite_gl_() noexcept;
 

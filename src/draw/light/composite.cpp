@@ -463,17 +463,21 @@ void renderer::light_unload_composite() noexcept {
     light_destroy_composite_gl_();
 }
 
+void renderer::light_fail_missing_composite_() const {
+    // 【缺合成 shader 而有光 ⇒ L3】不保留硬编码加法兜底。
+    error_value e;
+    e.cls = error_class::boundary_validation;
+    e.where = "light.commit 的合成 shader";
+    e.got = "未加载";
+    e.want = "先 wag.light.load_composite { path, blend }";
+    e.sentence = "有光但没有合成 shader";
+    fail_boundary(e);
+}
+
 void renderer::render_light_composite_() {
 #if defined(WAG_HAVE_SDL3)
-    // 【缺合成 shader 而有光 ⇒ L3】不保留硬编码加法兜底。
     if (!light_composite_loaded_ || light_composite_prog_ == 0) {
-        error_value e;
-        e.cls = error_class::boundary_validation;
-        e.where = "light.commit 的合成 shader";
-        e.got = "未加载";
-        e.want = "先 wag.light.load_composite { path, blend }";
-        e.sentence = "有光但没有合成 shader";
-        fail_boundary(e);
+        light_fail_missing_composite_();
     }
 
     const auto t0 = std::chrono::steady_clock::now();

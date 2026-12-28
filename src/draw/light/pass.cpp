@@ -222,6 +222,58 @@ void renderer::render_light_pass_() {
     if (lights_.empty()) {
         return;
     }
+    // C-015：缺合成 shader ⇒ L3。必须在改任何 GL 状态之前抛出（fail_boundary 是
+    // longjmp，C++ 析构不执行；若在绑定光图后才抛，FBO/混合会留在离屏状态）。
+    if (!light_composite_loaded_ || light_composite_prog_ == 0) {
+        light_fail_missing_composite_();
+    }
+    // C-016：按 gobo 纹理分批。同纹理同批；无 gobo 用白纹理（采样得到 1）。
+    // 【为什么分批】实例属性里没有纹理槽；同一 draw call 只能绑一张 u_gobo。
+    // 契约要求“按 gobo 纹理分批；同纹理同批”。
+    // 【为什么在绑目标之前】gobo 句柄失效是 L3；先解析完再改 GL 状态，
+    //   抛错时 FBO / 混合仍是调用前状态。
+    struct gobo_batch {
+        gl_api::uint_t tex = 0;
+        std::vector<std::size_t> indices;
+    };
+    std::vector<gobo_batch> batches;
+    std::vector<gl_api::uint_t> gobo_textures;
+    for (std::size_t i = 0; i < lights_.size(); ++i) {
+        const light::light& l = lights_[i];
+        gl_api::uint_t tex = white_texture_;
+        if (l.gobo != 0) {
+            gl_api::uint_t t = 0;
+            double pw = 0.0;
+            double ph = 0.0;
+            if (!image_texture_(l.gobo, t, pw, ph)) {
+                // C-016：图片在 spawn/write 后失效（卸载/同名覆盖）⇒ commit 时 L3。
+                error_value e;
+                e.cls = error_class::boundary_validation;
+                e.where = "light.commit 的 gobo 图片句柄";
+                e.got = "句柄已失效";
+                e.want = "一个仍有效的图片句柄，或 0（无 gobo）";
+                e.sentence = "光的 gobo 图片句柄已失效";
+                fail_boundary(e);
+            }
+            tex = t;
+            gobo_textures.push_back(t);
+        }
+        bool found = false;
+        for (gobo_batch& b : batches) {
+            if (b.tex == tex) {
+                b.indices.push_back(i);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            gobo_batch b;
+            b.tex = tex;
+            b.indices.push_back(i);
+            batches.push_back(std::move(b));
+        }
+    }
+
     const auto mask_start = std::chrono::steady_clock::now();
     render_occluder_mask_();
     frame_light_mask_ms_ += std::chrono::duration<double, std::milli>(
@@ -391,56 +443,13 @@ void renderer::render_light_pass_() {
                               -1.0f, -1.0f, 1.0f};
         gl_api::uniform_matrix_3fv(g_light.u_pixel_to_ndc, 1, 0, mat);
     }
-    // C-016：按 gobo 纹理分批。同纹理同批；无 gobo 用白纹理（采样得到 1）。
-    // 【为什么分批】实例属性里没有纹理槽；同一 draw call 只能绑一张 u_gobo。
-    // 契约要求“按 gobo 纹理分批；同纹理同批”。
-    // 【预算】本帧 gobo 纹理 + 遮挡者图片纹理合并计数；>64 ⇒ L2 一次。
-    // 【整帧并集】frame_light_texture_ids_ 跨多次光通道（多带）累积；
-    //   每次只追加本带实际进入光通道的纹理，去重后统计整帧数量。
-    struct gobo_batch {
-        gl_api::uint_t tex = 0;
-        std::vector<std::size_t> indices;
-    };
-    std::vector<gobo_batch> batches;
-    for (std::size_t i = 0; i < lights_.size(); ++i) {
-        const light::light& l = lights_[i];
-        gl_api::uint_t tex = white_texture_;
-        if (l.gobo != 0) {
-            gl_api::uint_t t = 0;
-            double pw = 0.0;
-            double ph = 0.0;
-            if (!image_texture_(l.gobo, t, pw, ph)) {
-                // C-016：图片在 spawn/write 后失效（卸载/同名覆盖）⇒ commit 时 L3。
-                error_value e;
-                e.cls = error_class::boundary_validation;
-                e.where = "light.commit 的 gobo 图片句柄";
-                e.got = "句柄已失效";
-                e.want = "一个仍有效的图片句柄，或 0（无 gobo）";
-                e.sentence = "光的 gobo 图片句柄已失效";
-                fail_boundary(e);
-            }
-            tex = t;
-            frame_light_texture_ids_.push_back(t);
-        }
-        bool found = false;
-        for (gobo_batch& b : batches) {
-            if (b.tex == tex) {
-                b.indices.push_back(i);
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            gobo_batch b;
-            b.tex = tex;
-            b.indices.push_back(i);
-            batches.push_back(std::move(b));
-        }
-    }
     // C-016：纹理预算合并（gobo + 遮挡者图片纹理）。遮挡者图片在 C-018
     // 进入遮蔽图，也计入同一份预算；按纹理去重。
     // 【只计进入光通道的】本函数就是光通道：gobo 是本带实际渲染的光，
     //   遮挡者图片是本次遮蔽图实际采样的 image。没有光通道时不会执行到这里。
+    for (const gl_api::uint_t t : gobo_textures) {
+        frame_light_texture_ids_.push_back(t);
+    }
     for (const auto& kv : occluder_pools_) {
         kv.second.for_each_live([this](const light::occluder& o) {
             if (o.image == 0) {

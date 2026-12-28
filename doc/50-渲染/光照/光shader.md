@@ -60,7 +60,8 @@ gobo 采样 UV 是光的四边形角 `a_corner`（0..1）；引擎按 gobo 纹�
 引擎不做颜色乘法，由光 shader 决定怎么乘进光。
 
 法线缓冲（`u_katakoruphos`，unit 3）及其 `u_katakoruphos_size` / `u_katakoruphos_uv`
-已由引擎写入并绑定；当前 v1 光 shader 还没有采样它，等 light shader v2 才读取。
+已由引擎写入并绑定；项目 `light.fs`（v2 接口）已采样它：`A=0` 时保留原公式，
+`A=1` 时解码 `n = rgb*2-1` 并乘 `N·L`。旧 v1 shader 不声明就忽略。
 法线缓冲本身怎么生成见 [法线与法线缓冲](法线与法线缓冲.md)。
 
 ## 场景 shader 采样光图：`u_light`（C-014）

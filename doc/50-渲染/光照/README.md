@@ -11,6 +11,7 @@
 | 遮挡者池、遮蔽图 | [遮挡者](遮挡者.md) |
 | 光图读回（`light.read`）与遮挡查询（`light.cast`） | [查询与回读](查询与回读.md) |
 | 光 shader（`light.vs` / `light.fs`） | [光shader](光shader.md) |
+| 脚本合成 shader（`load_composite` / `unload_composite`、8 档混合） | [合成shader](合成shader.md) |
 | 法线贴图（`kathetos`）与法线缓冲（`katakoruphos`） | [法线与法线缓冲](法线与法线缓冲.md) |
 
 ## 一、它是什么，不是什么
@@ -22,6 +23,7 @@
 - 按 `band` 把场景与光合成；
 - 提供曝光、统计与遮挡者池；
 - 提供光图读回（`light.read`）与遮挡查询（`light.cast`）；
+- 提供脚本合成 shader（C-015）与场景 shader 的 `u_light` 受光采样（C-014）；
 - 按已画对象与 `kathetos` 生成 `katakoruphos` 法线缓冲（光 shader v2 起消费）。
 
 引擎不负责：
@@ -190,6 +192,8 @@ wag.light.spawn {
 - `katakoruphos` 法线缓冲固定 **960×540** RGBA8，与光图同矩形、同半分辨率，但分两张纹理；
 - 填充像素会统计到 `fill_ratio`；填充超过 32× 光图像素会记 L2；
 - `light.read` 每帧最多 64 次读回调用，超过记 L2；`light.cast` 每帧最多 256 次调用，超过记 L2；
+- 有光 commit 必须已加载合成 shader，否则 L3；合成 shader 曝光只乘一次；
+- 场景自定义 shader 的 `u_light` 固定绑纹理单元 2；合成 shader 的 `u_light` 固定绑纹理单元 0；
 - 遮挡者池容量 32767/池；
 - 不要每帧重建遮挡者池；
 - 不要把光 shader 当普通绘制状态；它单独加载；

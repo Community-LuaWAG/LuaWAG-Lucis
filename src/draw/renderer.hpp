@@ -1452,6 +1452,13 @@ private:
     render_target band_mask_;
     bool band_mask_active_ = false;
 
+ /// 法线缓冲（C-012/C-020：RGBA8、半分辨率、与光图同矩形；A=有无法线数据）
+ /// 【清】begin_frame 清一次，A 全 0；没有绘制项 ⇒ A 全 0。
+ /// 【写】commit 时写本带及以下已画对象；无 band 时 end_frame 默认单带前写；
+ ///   单张累积、后带覆盖前带。
+ /// 【读】光 shader 的 u_katakoruphos（unit 3）读它；与光图分两张。
+    render_target katakoruphos_;
+
  /// 曝光（D6.5：全局每帧一个值；只作用于光，不作用于场景）
     float exposure_ = 1.0f;
 
@@ -1793,6 +1800,28 @@ private:
  /// 按带的范围，把本带对象（draw_items_ 里 layer 落入范围内的）画进掩码。
     void render_band_mask_(std::int64_t from, std::int64_t to);
 
+ /// C-012/C-020：把已画对象的法线写进 katakoruphos 缓冲。
+ ///
+ /// 【范围】`max_layer` 为空 ⇒ 全部（默认单带）；否则只写 `layer <= max_layer`
+ ///   的绘制项（本带及以下；本带之上留给后续带）。
+ /// 【几何】复用 draw_items_ 的窗口像素顶点；CPU 反算回逻辑世界坐标，再按
+ ///   light_space_ 投到法线缓冲（与光图同矩形、同朝向）。
+ /// 【自定义 shader 项】V1 由引擎统一写：顶点是整帧像素（与普通项的窗口像素
+ ///   同域），直接按 transform_ 的逆变换反算回逻辑坐标；shader 自写缓冲后置。
+ /// 【A 通道】写到的像素 A=1；无 kathetos 写默认法线 (0,0,1)；空像素保持 A=0。
+ /// 【调用时机】必须在 sort_and_emit_draws_() 之前（之后 draw_items_ 已清空）。
+    void render_katakoruphos_(const std::int64_t* max_layer);
+
+ /// C-020：每帧清一次 katakoruphos 缓冲（A 全 0）。
+ ///
+ /// 【为什么单独一个入口】begin_frame 要在绑定场景目标之前创建/清它；
+ ///   而 GPU 目标（FBO/纹理）的建/绑/解绑归 targets.cpp。
+ /// 【调用时机】begin_frame 里、任何 commit 之前。
+    void clear_katakoruphos_();
+
+ /// 法线缓冲自检（WAG_KATAKORUPHOS_SELFTEST=1）；验收后删除。
+    void debug_katakoruphos_selftest_();
+
  /// 图片族的内部卸载（供覆盖与显式 Unload 共用）：代数 +1、移出名字表、
  /// **纹理名推进挂起队列**（帧末才真删，见 `pending_destroy_tex_`）。
     void unload_image_slot_(std::uint32_t slot);
@@ -2091,6 +2120,16 @@ private:
  /// （代价是每个 item 多 ~32 字节；容器落地后同批共享同一份，实际浪费很小。）
         fog_state fog;
     };
+
+ /// 绘制项的最终顺序比较器（C-020 法线写入与 sort_and_emit_draws_ 共用）。
+ ///
+ /// 【为什么抽出来】法线缓冲按“已画对象”的顺序写入（后画覆盖先画）；
+ ///   这个顺序必须与 sort_and_emit_draws_ 的排序完全一致，否则重叠对象的
+ ///   法线会被写反。比较器只保留一份，避免“第二路径”。
+ /// 【比较键】阶段 → layer → z → 来源 → 混合状态 → 创建序（全部升序）。
+    static bool draw_item_less_(const draw_item& a,
+                                const draw_item& b) noexcept;
+
     std::vector<vertex> frame_vertices_;   ///< 帧顶点池（每帧清空，容量跨帧复用）
     std::vector<draw_item> draw_items_;    ///< 帧绘制列表（每帧清空）
     std::uint64_t creation_counter_ = 0;   ///< 全局单调创建序（跨帧不复位）

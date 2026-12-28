@@ -686,6 +686,10 @@ void renderer::begin_frame(const space::transform& transform,
  // 目标尺寸由 render_size 决定；默认 1920×1080。
     output_w_ = fb_w;
     output_h_ = fb_h;
+ // C-020：每帧清一次法线缓冲（A 全 0）。【顺序】必须在绑定场景目标之前：
+ //   清屏会临时绑自己的 FBO，完成后把 FBO 绑定还给调用方（targets.cpp）。
+ //   放在后面的话，本帧的场景绘制会落到别处。
+    clear_katakoruphos_();
     const int target_w = (scene_w_ > 0) ? scene_w_ : fb_w;
     const int target_h = (scene_h_ > 0) ? scene_h_ : fb_h;
     ensure_render_target_(scene_target_, target_w, target_h, false);
@@ -789,6 +793,7 @@ void renderer::begin_frame(const space::transform& transform,
     debug_band_selftest_();
     debug_selfonly_selftest_();
     debug_budget_selftest_();
+    debug_katakoruphos_selftest_();
 #endif
 }
 
@@ -804,6 +809,12 @@ void renderer::end_frame() {
  // 【它不呈现】呈现是阶段 12 的事，属于窗口（platform::window::present）。
  // 把换缓冲放在这里会让"谁负责呈现"有两个答案。
 #if defined(WAG_HAVE_SDL3)
+ // C-020：无 band 的默认单带。法线写入必须早于 sort_and_emit_draws_：
+ //   发射会把 draw_items_ 清空，之后就没有几何可写。
+ //   有 band 时各带在 light_commit() 里写“本带及以下”，这里不写。
+    if (bands_.empty()) {
+        render_katakoruphos_(nullptr);
+    }
     sort_and_emit_draws_();
     flush_batch_();
  // C-004：有 band 时，只由 commit 绘制；end_frame 不再补画未 commit 的提交光。
@@ -1892,38 +1903,38 @@ void renderer::collect_triangles_(const vertex* gpu, std::size_t count,
 // 排序 + 发射（end_frame）—— 批缓冲此时退为"发射目标"
 // =============================================================================
 
+bool renderer::draw_item_less_(const draw_item& a,
+                               const draw_item& b) noexcept {
+ // 【单一顺序来源】法线缓冲（C-020）与最终发射必须用同一个顺序：
+ //   重叠对象后画覆盖先画；若两处各写一份比较器，迟早会出现
+ //   “场景里后画、法线缓冲里先写”的静默错。
+ // 【键序】阶段 → layer → z → 来源 → 混合状态 → 创建序（全部升序）。
+    if (a.stage != b.stage) {
+        return a.stage < b.stage;
+    }
+    if (a.layer != b.layer) {
+        return a.layer < b.layer;
+    }
+    if (a.z != b.z) {
+        return a.z < b.z;
+    }
+    if (a.source != b.source) {
+        return a.source < b.source;
+    }
+    if (a.blend != b.blend) {
+        return static_cast<std::uint8_t>(a.blend) <
+               static_cast<std::uint8_t>(b.blend);
+    }
+    return a.sequence < b.sequence;
+}
+
 void renderer::sort_and_emit_draws_() {
  // ---- 稳定排序（排序键从高到低）----
- // 画布/目标（常量 screen）→ 阶段 → layer → z → 来源 → 混合状态（未落地）
+ // 画布/目标（常量 screen）→ 阶段 → layer → z → 来源 → 混合状态
  // → 创建序。创建序由稳定排序保证（相等键保持收集序 = 后收集的在后
  // = 在上），comparator 里的 sequence 是给未来"跨池创建序"留的锚。
  // 【z 用精确相等比较】z 表达顺序与批处理此消彼长。
-    std::stable_sort(draw_items_.begin(), draw_items_.end(),
-                     [](const draw_item& a, const draw_item& b) {
-                         if (a.stage != b.stage) {
-                             return a.stage < b.stage;
-                         }
-                         if (a.layer != b.layer) {
-                             return a.layer < b.layer;
-                         }
-                         if (a.z != b.z) {
-                             return a.z < b.z;
-                         }
-                         if (a.source != b.source) {
-                             return a.source < b.source;
-                         }
- // 【排序键的一维：混合状态】键序：
- // 画布/目标 → 阶段 → layer → z → 来源 → **混合状态** → 创建序
- // ⇒ 它在创建序**之前**（同 blend 才能连成一批），
- // 在来源**之后**（"同层同 z 内池先脚本后"那条不能被它破坏）。
- // ⚠️ 后果：同一个 (layer, z) 内混用不同混合 ⇒ 引擎按 blend **分组重排**，
- // 不是按调用序 —— 这正是 写的"作者义务"。
-                         if (a.blend != b.blend) {
-                             return static_cast<std::uint8_t>(a.blend) <
-                                    static_cast<std::uint8_t>(b.blend);
-                         }
-                         return a.sequence < b.sequence;
-                     });
+    std::stable_sort(draw_items_.begin(), draw_items_.end(), draw_item_less_);
 
  // ---- 逐项发射进批缓冲 ----
  // 【触发① 装不下】项的顶点/索引放不下 ⇒ 先 flush（保持提交顺序）。

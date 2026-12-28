@@ -73,6 +73,11 @@ struct light_gl_state {
     gl_api::int_t u_pixel_to_ndc = -1;
     gl_api::int_t u_light_space = -1;
     gl_api::int_t u_band_space = -1;
+ // C-008b/C-012：法线缓冲的采样器与采样矩形（与 u_light 同形）。
+ // 旧 v1 shader 不声明它们 ⇒ location = -1 ⇒ 下面的绑定是 no-op。
+    gl_api::int_t u_katakoruphos = -1;
+    gl_api::int_t u_katakoruphos_size = -1;
+    gl_api::int_t u_katakoruphos_uv = -1;
     gl_api::uint_t vao = 0;
     gl_api::uint_t quad = 0;
     gl_api::uint_t inst = 0;
@@ -141,6 +146,13 @@ bool renderer::light_load_shader(const std::string& dir, std::string& err) {
     g_light.u_pixel_to_ndc = gl_api::get_uniform_location(prog, "u_pixel_to_ndc");
     g_light.u_light_space = gl_api::get_uniform_location(prog, "u_light_space");
     g_light.u_band_space = gl_api::get_uniform_location(prog, "u_band_space");
+ // C-008b/C-012：法线缓冲的三个 uniform 名是契约（light_shader_v2 用）。
+ // v1 shader 没声明 ⇒ 位置 -1，render_light_pass_ 里会跳过绑定。
+    g_light.u_katakoruphos = gl_api::get_uniform_location(prog, "u_katakoruphos");
+    g_light.u_katakoruphos_size =
+        gl_api::get_uniform_location(prog, "u_katakoruphos_size");
+    g_light.u_katakoruphos_uv =
+        gl_api::get_uniform_location(prog, "u_katakoruphos_uv");
     light_shader_dir_ = dir;
     light_prog_dirty_ = false;
     log::record("light", log::format("光 shader 已加载", dir));
@@ -271,12 +283,32 @@ void renderer::render_light_pass_() {
                          (band_mask_active_ && band_mask_.tex != 0)
                              ? band_mask_.tex
                              : occluder_mask_.tex);
+ // C-008b/C-012：3 号单元是 katakoruphos 法线缓冲（与光图同矩形、同尺寸）。
+ // 没有目标时兜底到默认法线纹理（正常路径在 begin_frame 已建好并清 A=0）。
+    gl_api::active_texture(0x84C3);
+    gl_api::bind_texture(GL_TEXTURE_2D, (katakoruphos_.tex != 0)
+                                              ? katakoruphos_.tex
+                                              : default_kathetos_texture_);
     gl_api::active_texture(0x84C0);
     if (g_light.u_mask >= 0) {
         gl_api::uniform_1i(g_light.u_mask, 0);
     }
     if (g_light.u_band_mask >= 0) {
         gl_api::uniform_1i(g_light.u_band_mask, 1);
+    }
+ // C-008b：u_katakoruphos 固定读 unit 3；u_katakoruphos_uv 是光图 UV →
+ // 法线缓冲 UV 的仿射。两者同矩形、同半分辨率 ⇒ 恒等 (1,1,0,0)。
+    if (g_light.u_katakoruphos >= 0) {
+        gl_api::uniform_1i(g_light.u_katakoruphos, 3);
+    }
+    if (g_light.u_katakoruphos_size >= 0) {
+        gl_api::uniform_2f(
+            g_light.u_katakoruphos_size,
+            static_cast<float>((katakoruphos_.w > 0) ? katakoruphos_.w : lw),
+            static_cast<float>((katakoruphos_.h > 0) ? katakoruphos_.h : lh));
+    }
+    if (g_light.u_katakoruphos_uv >= 0) {
+        gl_api::uniform_4f(g_light.u_katakoruphos_uv, 1.0f, 1.0f, 0.0f, 0.0f);
     }
     if (g_light.u_mask_size >= 0) {
         gl_api::uniform_2f(g_light.u_mask_size,

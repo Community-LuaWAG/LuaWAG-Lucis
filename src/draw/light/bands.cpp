@@ -5,6 +5,7 @@
 //    · light_add / light_clear（一次性光的入口）
 //    · band 声明、commit（按 layer 过滤、发射本带几何）
 //    · self_only 的本带掩码（commit 时、sort 之前画）
+//    · katakoruphos 法线缓冲的写入（C-012/C-020：commit 时写本带及以下）
 //    · take_light_stats（本帧计数 + 预算超限标记）
 //    · 带 / self_only / 预算三个自检
 //  【依赖】pass.cpp 的 render_light_pass_；shader_util.hpp 的编译 helper。
@@ -22,6 +23,9 @@
 #endif
 
 #include <chrono>
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -204,6 +208,12 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
         log::warn("light", log::format("commit 次数超过 8",
                                "本帧 " + std::to_string(frame_commits_) + " 次"));
     }
+ // C-012/C-020：法线写入与 commit 同步，且与“本带有没有光”无关。
+ // 【为什么在空提交之前】commit 是带边界：本带及以下已画对象的法线属于
+ //   表面数据，不依赖本带是否选中了光。若因为 selected.empty() 跳过，
+ //   “有数据但没喂 kathetos”的 A=1/默认法线验收就会漏掉。
+ // 【为什么必须在 sort_and_emit_draws_ 之前】它会在发射后清空 draw_items_。
+    render_katakoruphos_(&it->second.to);
     if (selected.empty()) {
         band_mask_active_ = false;
         finish_cpu();
@@ -392,6 +402,390 @@ void main() { frag = vec4(1.0, 0.0, 0.0, 1.0); }
     gl_api::bind_vertex_array(0);
     unbind_render_target_();
     band_mask_active_ = true;
+}
+
+// =============================================================================
+//  C-012 / C-020：katakoruphos 法线缓冲
+//
+//  【它是什么】半分辨率 RGBA8；RGB = 法线编码（n = rgb * 2 - 1），
+//    A = 1 表示该像素有几何覆盖（有法线数据），A = 0 表示没有数据。
+//  【与光图的关系】与光图同矩形（light_space_）、同尺寸（960×540），
+//    但是两张纹理：光图是 RGBA16F 的加色结果，法线缓冲是 RGBA8 表面方向。
+//  【谁写】V1 由引擎统一写：按 draw_items_ 的几何 + 每项的 kathetos 纹理、
+//    UV 仿射与 normal_matrix；自定义 shader 自写后置，V1 不认。
+//  【何时写】显式 band：light_commit() 在发射/清空 draw_items_ 之前写本带
+//    及以下已画对象；无 band 的默认单带：end_frame() 在发射之前写全部。
+//  【为什么用 draw_items_】它已经按最终绘序排过序、并且做过世界→窗口变换；
+//    法线缓冲必须与最终画面看到的是同一批对象。
+//  【A 为什么不是默认法线】A = 0 是“没有数据”，A = 1 且 RGB=(0.5,0.5,1)
+//    才是“有几何、但没喂 kathetos”。所以 begin_frame 清成 (0,0,0,0)，
+//    不是清成默认法线。
+// =============================================================================
+
+void renderer::clear_katakoruphos_() {
+ // 【尺寸固定】C-020：半分辨率 960×540，与光图同矩形；不随场景尺寸变化。
+    ensure_render_target_(katakoruphos_, light::map_width, light::map_height,
+                          false);
+    if (katakoruphos_.fbo == 0) {
+        return; // 没有可用目标（无 GL 或创建失败已被 L4 拦下）；防御性返回
+    }
+    bind_render_target_(katakoruphos_);
+ // 【保存混合状态】本函数会在 begin_frame 末尾被调用，也可能被自检调用；
+ //   清屏不是绘制，不应该改变调用方对混合的假设。
+    const GLboolean blend_was = glIsEnabled(GL_BLEND);
+    glDisable(GL_BLEND);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f); // A=0：无数据；RGB 不解释
+    glClear(GL_COLOR_BUFFER_BIT);
+    unbind_render_target_();
+    if (blend_was == GL_TRUE) {
+        glEnable(GL_BLEND);
+    } else {
+        glDisable(GL_BLEND);
+    }
+}
+
+void renderer::render_katakoruphos_(const std::int64_t* max_layer) {
+ // 【没有绘制项 ⇒ 不碰缓冲】begin_frame 已经清成 A=0；这里若再清一次，
+ //   就会把前一条带已经写好的累积数据擦掉（方案 B：单张累积）。
+    if (draw_items_.empty()) {
+        return;
+    }
+ // 【退化保护】窗口最小化时 transform_ 可能退化成全 0；此时不能反算世界坐标。
+    if (transform_.m00 == 0.0 || transform_.m11 == 0.0) {
+        return;
+    }
+    if (!light_space_.is_valid()) {
+        return;
+    }
+
+ // 【排序必须与最终发射一致】后画覆盖先画。比较器只有一份（draw_item_less_），
+ //   所以这里不会出现“场景里后画、法线缓冲里先写”的分裂。
+    std::stable_sort(draw_items_.begin(), draw_items_.end(), draw_item_less_);
+
+    const int bw = light::map_width;
+    const int bh = light::map_height;
+    ensure_render_target_(katakoruphos_, bw, bh, false);
+    if (katakoruphos_.fbo == 0) {
+        return;
+    }
+
+ // 【顶点格式】位置是光空间归一化 UV（0..1），纹理坐标是 kathetos 的归一化
+ //   UV。法线矩阵逐项变化，走 uniform；kathetos 纹理逐项变化，走逐项绑定。
+    struct normal_vertex {
+        float px; // 光空间 UV x（0..1）
+        float py; // 光空间 UV y（0..1）
+        float u;  // kathetos 归一化 UV x
+        float v;  // kathetos 归一化 UV y
+    };
+    struct normal_range {
+        std::size_t first = 0;   // 在 verts 中的起始顶点
+        std::size_t count = 0;   // 三角形列表顶点数（3 的倍数）
+        gl_api::uint_t tex = 0;  // kathetos 纹理（无关联时是默认法线纹理）
+        float nm[4] = {1.0f, 0.0f, 0.0f, 1.0f}; // 行主序 m00,m01,m10,m11
+    };
+    std::vector<normal_vertex> verts;
+    std::vector<normal_range> ranges;
+    verts.reserve(draw_items_.size() * 6);
+    ranges.reserve(draw_items_.size());
+
+    for (const draw_item& it : draw_items_) {
+ // C-012：commit 写“本带及以下”；默认单带（max_layer == nullptr）写全部。
+        if (max_layer != nullptr && it.layer > *max_layer) {
+            continue;
+        }
+        if (it.vertex_begin + it.vertex_count > frame_vertices_.size()) {
+            continue;
+        }
+ // C-012：没喂 kathetos 的绘制项写默认法线 (0,0,1)；默认纹理正是
+ //   (0.5,0.5,1.0) 编码的 1×1 纹理，解码后就是 (0,0,1)。
+        const gl_api::uint_t tex = (it.kathetos_tex != 0)
+                                       ? it.kathetos_tex
+                                       : default_kathetos_texture_;
+        if (tex == 0) {
+            continue; // 正常构建不会发生；防御性跳过，避免采样未初始化纹理
+        }
+
+        const vertex* src = frame_vertices_.data() + it.vertex_begin;
+        const std::size_t first = verts.size();
+ // 【每个顶点的两步换算】
+ //   ① 窗口坐标 → 逻辑世界坐标：transform_ 的逆（对角仿射，直接反解）。
+ //      draw_items_ 的顶点已是窗口像素（普通项经 transform_ 变换，自定义
+ //      shader 项本来就是整帧像素 = 同一个窗口坐标域）。
+ //   ② 世界坐标 → light space UV：与光图/light.vs 同一套矩形。
+ //   kathetos UV：先复现场景 shader 的 v_uv = a_uv * inv_size，再乘
+ //   C-011 的仿射 kat_uv = v_uv * kathetos_uv.xy + kathetos_uv.zw。
+        const auto push = [&](const vertex& a) {
+            const double wx = transform_.unapply_x(a.x);
+            const double wy = transform_.unapply_y(a.y);
+            const float lu = static_cast<float>(
+                (wx - light_space_.l) / light_space_.w);
+            const float lv = static_cast<float>(
+                (wy - light_space_.b) / light_space_.h);
+            const float v_uv_x = a.u * it.inv_size[0];
+            const float v_uv_y = a.v * it.inv_size[1];
+            normal_vertex nv;
+            nv.px = lu;
+            nv.py = lv;
+            nv.u = v_uv_x * it.kathetos_uv[0] + it.kathetos_uv[2];
+            nv.v = v_uv_y * it.kathetos_uv[1] + it.kathetos_uv[3];
+            verts.push_back(nv);
+        };
+
+ // 【扇形 / 三角形列表】与 sort_and_emit_draws_ 的展开规则一致：
+ //   扇形按 (v0, vk, vk+1) 展开；三角形列表按原顺序每 3 个一组。
+        if (it.topology == 0) {
+            for (std::uint32_t k = 1; k + 1 < it.vertex_count; ++k) {
+                push(src[0]);
+                push(src[k]);
+                push(src[k + 1]);
+            }
+        } else {
+            for (std::uint32_t k = 0; k < it.vertex_count; ++k) {
+                push(src[k]);
+            }
+        }
+        const std::size_t count = verts.size() - first;
+        if (count == 0) {
+            continue;
+        }
+        normal_range r;
+        r.first = first;
+        r.count = count;
+        r.tex = tex;
+        for (int k = 0; k < 4; ++k) {
+            r.nm[k] = it.normal_matrix[k];
+        }
+        ranges.push_back(r);
+    }
+    if (ranges.empty()) {
+        return;
+    }
+
+ // 【资源：一次建、跨帧复用】与 band mask / 遮蔽图同一个模式。
+    struct resources {
+        gl_api::uint_t prog = 0;
+        gl_api::uint_t vao = 0;
+        gl_api::uint_t vbo = 0;
+        gl_api::int_t u_kathetos = -1;
+        gl_api::int_t u_normal_matrix = -1;
+        bool ready = false;
+    };
+    static resources r;
+    if (!r.ready) {
+        const char* vs_src = R"(#version 330 core
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
+out vec2 v_uv;
+void main() {
+    v_uv = a_uv;
+    gl_Position = vec4(a_pos * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+        const char* fs_src = R"(#version 330 core
+in vec2 v_uv;
+uniform sampler2D u_kathetos;
+uniform vec4 u_normal_matrix;
+out vec4 frag;
+void main() {
+    vec3 n = texture(u_kathetos, v_uv).rgb * 2.0 - 1.0;
+    vec2 t = vec2(n.x * u_normal_matrix.x + n.y * u_normal_matrix.y,
+                  n.x * u_normal_matrix.z + n.y * u_normal_matrix.w);
+    vec3 out_n = vec3(t, n.z);
+    frag = vec4(out_n * 0.5 + 0.5, 1.0);
+}
+)";
+        const gl_api::uint_t vs =
+            light_compile_stage(gl_api::vertex_shader, vs_src, "法线缓冲顶点");
+        const gl_api::uint_t fs =
+            light_compile_stage(gl_api::fragment_shader, fs_src, "法线缓冲片元");
+        r.prog = light_link_stage(vs, fs);
+        gl_api::delete_shader(vs);
+        gl_api::delete_shader(fs);
+
+        gl_api::gen_vertex_arrays(1, &r.vao);
+        gl_api::gen_buffers(1, &r.vbo);
+        gl_api::bind_vertex_array(r.vao);
+        gl_api::bind_buffer(gl_api::array_buffer, r.vbo);
+        gl_api::vertex_attrib_pointer(0, 2, GL_FLOAT, 0,
+                                      4 * sizeof(float), nullptr);
+        gl_api::enable_vertex_attrib_array(0);
+        gl_api::vertex_attrib_pointer(
+            1, 2, GL_FLOAT, 0, 4 * sizeof(float),
+            reinterpret_cast<const void*>(
+                static_cast<std::uintptr_t>(2 * sizeof(float))));
+        gl_api::enable_vertex_attrib_array(1);
+        gl_api::bind_vertex_array(0);
+        r.u_kathetos = gl_api::get_uniform_location(r.prog, "u_kathetos");
+        r.u_normal_matrix =
+            gl_api::get_uniform_location(r.prog, "u_normal_matrix");
+        r.ready = true;
+    }
+
+ // 【写入目标】不清屏：方案 B 是单张累积，本带只覆盖自己画到的像素。
+    bind_render_target_(katakoruphos_);
+    const GLboolean blend_was = glIsEnabled(GL_BLEND);
+    glDisable(GL_BLEND); // 法线是数据，不是颜色；不能做 alpha 混合
+    gl_api::use_program(r.prog);
+    gl_api::bind_vertex_array(r.vao);
+    gl_api::bind_buffer(gl_api::array_buffer, r.vbo);
+    gl_api::buffer_data(
+        gl_api::array_buffer,
+        static_cast<gl_api::sizeiptr_t>(verts.size() * sizeof(normal_vertex)),
+        verts.data(), gl_api::stream_draw);
+    gl_api::active_texture(0x84C0);
+    if (r.u_kathetos >= 0) {
+        gl_api::uniform_1i(r.u_kathetos, 0);
+    }
+ // 【逐项绘制】kathetos 纹理与法线矩阵都是逐项的批状态；这里只写缓冲，
+ //   不参与场景合批。V1 接受每项一次 draw call（法线缓冲只在 commit 写）。
+    for (const normal_range& rg : ranges) {
+        gl_api::bind_texture(GL_TEXTURE_2D, rg.tex);
+        if (r.u_normal_matrix >= 0) {
+            gl_api::uniform_4f(r.u_normal_matrix, rg.nm[0], rg.nm[1],
+                               rg.nm[2], rg.nm[3]);
+        }
+        gl_api::draw_arrays(GL_TRIANGLES, static_cast<gl_api::int_t>(rg.first),
+                            static_cast<gl_api::int_t>(rg.count));
+    }
+    gl_api::bind_vertex_array(0);
+    gl_api::bind_texture(GL_TEXTURE_2D, 0);
+    gl_api::use_program(0);
+    unbind_render_target_();
+    if (blend_was == GL_TRUE) {
+        glEnable(GL_BLEND);
+    } else {
+        glDisable(GL_BLEND);
+    }
+}
+
+void renderer::debug_katakoruphos_selftest_() {
+    static bool done = false;
+    if (done) {
+        return;
+    }
+    const char* env = std::getenv("WAG_KATAKORUPHOS_SELFTEST");
+    if (env == nullptr || env[0] == '\0' || env[0] == '0') {
+        return;
+    }
+    done = true;
+
+ // 【自检会临时塞绘制项】保存现场，测完还原，避免污染正式帧。
+    const std::vector<draw_item> saved_items = draw_items_;
+    const std::vector<vertex> saved_verts = frame_vertices_;
+    const std::uint64_t saved_counter = creation_counter_;
+
+ // ① 清空后任意像素 A=0（没有数据）。
+    clear_katakoruphos_();
+    unsigned char clear_px[4] = {0, 0, 0, 0};
+    bind_render_target_(katakoruphos_);
+    glReadPixels(katakoruphos_.w / 2, katakoruphos_.h / 2, 1, 1, GL_RGBA,
+                 GL_UNSIGNED_BYTE, clear_px);
+    unbind_render_target_();
+    const bool ok_clear = (clear_px[3] == 0);
+
+ // 【测试几何】正好覆盖 light_space_ 的四边形（窗口坐标），这样它的中心
+ //   一定落在法线缓冲的中心，不受信箱/缩放影响。
+    const double x0 = transform_.apply_x(light_space_.l, light_space_.b);
+    const double y0 = transform_.apply_y(light_space_.l, light_space_.b);
+    const double x1 = transform_.apply_x(light_space_.right(),
+                                         light_space_.top());
+    const double y1 = transform_.apply_y(light_space_.right(),
+                                         light_space_.top());
+    const auto add_test_quad = [&](gl_api::uint_t kath_tex,
+                                   const gl_api::float_t nm[4]) {
+        const std::uint32_t vb =
+            static_cast<std::uint32_t>(frame_vertices_.size());
+        vertex quad[4];
+        quad[0] = vertex{static_cast<float>(x0), static_cast<float>(y0), 0.0f,
+                         0.0f, 0.0f, 0xFFFFFFFFu};
+        quad[1] = vertex{static_cast<float>(x1), static_cast<float>(y0), 0.0f,
+                         1.0f, 0.0f, 0xFFFFFFFFu};
+        quad[2] = vertex{static_cast<float>(x1), static_cast<float>(y1), 0.0f,
+                         1.0f, 1.0f, 0xFFFFFFFFu};
+        quad[3] = vertex{static_cast<float>(x0), static_cast<float>(y1), 0.0f,
+                         0.0f, 1.0f, 0xFFFFFFFFu};
+        frame_vertices_.insert(frame_vertices_.end(), quad, quad + 4);
+        draw_item it;
+        it.stage = collect_stage_;
+        it.source = 1;
+        it.topology = 0;
+        it.layer = 0;
+        it.z = 0.0;
+        it.tex = 0;
+        it.inv_size[0] = 1.0f;
+        it.inv_size[1] = 1.0f;
+        it.vertex_begin = vb;
+        it.vertex_count = 4;
+        it.index_count = 6;
+        it.kathetos_tex = kath_tex;
+        it.kathetos_uv[0] = 1.0f;
+        it.kathetos_uv[1] = 1.0f;
+        it.kathetos_uv[2] = 0.0f;
+        it.kathetos_uv[3] = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            it.normal_matrix[k] = nm[k];
+        }
+        it.sequence = ++creation_counter_;
+        draw_items_.push_back(it);
+    };
+
+ // ② 无 kathetos：A=1，RGB=(128,128,255)（默认法线 (0,0,1) 的编码）。
+    const gl_api::float_t identity[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+    add_test_quad(0, identity);
+    render_katakoruphos_(nullptr);
+    unsigned char def_px[4] = {0, 0, 0, 0};
+    bind_render_target_(katakoruphos_);
+    glReadPixels(katakoruphos_.w / 2, katakoruphos_.h / 2, 1, 1, GL_RGBA,
+                 GL_UNSIGNED_BYTE, def_px);
+    unbind_render_target_();
+    const bool ok_default = (def_px[3] == 255 && def_px[0] == 128 &&
+                             def_px[1] == 128 && def_px[2] == 255);
+
+ // ③ 喂 kathetos（1×1，n=(1,0,0)）+ 镜像矩阵：解码 → 乘矩阵 → 重新编码。
+    gl_api::uint_t temp_tex = 0;
+    gl_api::gen_textures(1, &temp_tex);
+    if (temp_tex != 0) {
+        gl_api::active_texture(0x84C0);
+        gl_api::bind_texture(GL_TEXTURE_2D, temp_tex);
+        const unsigned char px[4] = {255, 128, 128, 255};
+        gl_api::tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA,
+                             GL_UNSIGNED_BYTE, px);
+        gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
+                                static_cast<gl_api::int_t>(gl_api::clamp_to_edge));
+        gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+                                static_cast<gl_api::int_t>(gl_api::clamp_to_edge));
+        gl_api::bind_texture(GL_TEXTURE_2D, 0);
+
+        draw_items_.clear();
+        frame_vertices_.clear();
+        const gl_api::float_t mirror_x[4] = {-1.0f, 0.0f, 0.0f, 1.0f};
+        add_test_quad(temp_tex, mirror_x);
+        render_katakoruphos_(nullptr);
+        unsigned char mir_px[4] = {0, 0, 0, 0};
+        bind_render_target_(katakoruphos_);
+        glReadPixels(katakoruphos_.w / 2, katakoruphos_.h / 2, 1, 1, GL_RGBA,
+                     GL_UNSIGNED_BYTE, mir_px);
+        unbind_render_target_();
+        const bool ok_mirror = (mir_px[3] == 255 && mir_px[0] == 0 &&
+                                mir_px[1] == 128 && mir_px[2] == 128);
+        log::record("katakoruphos",
+                    log::format("自检",
+                                (ok_clear && ok_default && ok_mirror)
+                                    ? "PASS：A=0 / 默认法线 / 镜像法线"
+                                    : "FAIL：见上"));
+        gl_api::delete_textures(1, &temp_tex);
+    } else {
+        log::record("katakoruphos", "自检：无法创建临时纹理，跳过镜像项");
+    }
+
+ // 【还原现场】测试项不属于本帧正式绘制；缓冲也重新清成 A=0，
+ //   否则自检留下的测试法线会被本帧真正的光通道读到。
+    draw_items_ = saved_items;
+    frame_vertices_ = saved_verts;
+    creation_counter_ = saved_counter;
+    clear_katakoruphos_();
 }
 
 void renderer::debug_band_selftest_() {

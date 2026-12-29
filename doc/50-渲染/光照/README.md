@@ -1,7 +1,7 @@
 # 光照
 
 > 这是 2D 光的**原语层**：脚本在光池里创建光、每帧提交句柄、声明带、提交带、写遮挡者。  
-> 设计文档里的高层封装（`apply` / `style` / 自动合成）**尚未落地**；下面的示例直接调 `wag.light.*`。
+> 库层 `Lumi.Lucis.light` 提供 `spawn_all` / `submit_all` / `style` / `auto_commit`（C-006）；下面的示例直接调 `wag.light.*`。
 
 ## 文档地图
 
@@ -199,4 +199,4 @@ wag.light.spawn {
 - 遮挡者池容量 32767/池；
 - 不要每帧重建遮挡者池；
 - 不要把光 shader 当普通绘制状态；它单独加载；
-- 没有高层 `apply` / `style` 时，批量提交要自己写。
+- 没有高层 `apply` 时，批量提交用 `Lumi.Lucis.light.spawn_all` / `submit_all`，或自己写；

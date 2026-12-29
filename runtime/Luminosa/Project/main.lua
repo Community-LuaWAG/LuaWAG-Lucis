@@ -366,6 +366,12 @@ local function test_render_frame()
         check(type(s.pool_alive) == "number", "stats 有 pool_alive")
         check(type(s.pool_peak) == "number", "stats 有 pool_peak")
         check(s.pool_alive >= #live, "pool_alive 覆盖已提交光")
+        -- C-006：池容量与剩余可创建数（库层 spawn_all 预检用）。
+        check(type(s.pool_cap) == "number" and s.pool_cap == 32767,
+              "stats 有 pool_cap = 32767")
+        check(type(s.pool_free) == "number", "stats 有 pool_free")
+        check(s.pool_free == s.pool_cap - s.pool_alive,
+              "pool_free = pool_cap - pool_alive")
     end
 end
 

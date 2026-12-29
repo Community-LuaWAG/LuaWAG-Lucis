@@ -5021,6 +5021,11 @@ int l_light_stats(lua_State* L) {
     lua_setfield(L, -2, "pool_alive");
     lua_pushinteger(L, static_cast<lua_Integer>(r.light_pool().peak_count()));
     lua_setfield(L, -2, "pool_peak");
+    // C-006：容量与剩余可创建数（库层 spawn_all 预检用；只读查询）。
+    lua_pushinteger(L, static_cast<lua_Integer>(r.light_pool().capacity));
+    lua_setfield(L, -2, "pool_cap");
+    lua_pushinteger(L, static_cast<lua_Integer>(r.light_pool().free_count()));
+    lua_setfield(L, -2, "pool_free");
     return 1;
 }
 

@@ -304,6 +304,13 @@ public:
     /// 存活数。
     [[nodiscard]] std::uint32_t alive_count() const noexcept { return alive_; }
 
+    /// 剩余可创建数（= capacity - alive_count）。
+    /// 【用途】库层批量创建前的容量预检（C-006）；只读查询，不改变池状态。
+    /// 【口径】它是“当前时刻”的剩余容量，不是跨帧事务保证。
+    [[nodiscard]] std::uint32_t free_count() const noexcept {
+        return pool_capacity - alive_;
+    }
+
     /// 历史峰值（自构造或上次 clear 以来）。
     [[nodiscard]] std::uint32_t peak_count() const noexcept { return peak_; }
 

@@ -31,6 +31,7 @@ add_library(wag_draw STATIC
     light/pass.cpp
     light/composite.cpp
     light/readback.cpp
+    light/accept.cpp
     renderer.hpp)
 
 target_include_directories(wag_draw PUBLIC ${CMAKE_SOURCE_DIR}/src)

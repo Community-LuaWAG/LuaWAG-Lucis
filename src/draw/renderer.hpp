@@ -1949,6 +1949,10 @@ private:
     /// 渲染真实像素并回读：gobo 棋盘、遮挡者颜色 mask、alpha-over、法线 N·L。
     void debug_light_visual_selftest_();
 
+    /// C-014/C-015/C-019/C-021/C-022 验收闭环（WAG_LIGHT_ACCEPT_SELFTEST=1）。
+    /// 旧 v1 shader、band 隔离、自定义 light space、合成档位、light.read、cast、法线方向。
+    void debug_light_accept_selftest_();
+
  /// 图片族的内部卸载（供覆盖与显式 Unload 共用）：代数 +1、移出名字表、
  /// **纹理名推进挂起队列**（帧末才真删，见 `pending_destroy_tex_`）。
     void unload_image_slot_(std::uint32_t slot);

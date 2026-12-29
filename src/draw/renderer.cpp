@@ -824,6 +824,7 @@ void renderer::begin_frame(const space::transform& transform,
     debug_budget_selftest_();
     debug_katakoruphos_selftest_();
     debug_light_visual_selftest_();
+    debug_light_accept_selftest_();
 #endif
 }
 

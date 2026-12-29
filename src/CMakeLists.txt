@@ -54,6 +54,10 @@ add_subdirectory(diagnostics)
 
 add_executable(LuaWAG main.cpp)
 
+# 【产物名】光照分支的 exe 带 -Lucis 后缀（LuaWAG-Lucis.exe），与主分支区分；
+#   target 名仍是 LuaWAG，既有链接/复制规则不用改，框架目录名也不变。
+set_target_properties(LuaWAG PROPERTIES OUTPUT_NAME "LuaWAG-Lucis")
+
 # Steam 构建：把运行库放到 exe 同目录，并让 main.cpp 看到 WAG_HAVE_STEAM。
 if(TARGET wag_steam)
     target_link_libraries(LuaWAG PRIVATE wag_steam)

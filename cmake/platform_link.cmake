@@ -54,7 +54,7 @@
 #    见 CMakePresets.json 的 release 预设。
 #
 #    验收方式（唯一可靠的）：
-#        objdump -p LuaWAG.exe | grep "DLL Name"
+#        objdump -p LuaWAG-Lucis.exe | grep "DLL Name"
 #    ⇒ 清单里**不得出现**：
 #        libgcc_s_*.dll / libstdc++-6.dll / libwinpthread-1.dll / msys-2.0.dll
 #

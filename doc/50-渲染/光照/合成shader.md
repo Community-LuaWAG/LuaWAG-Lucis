@@ -81,9 +81,13 @@ frag_color = vec4(light * u_exposure, 1.0);
 composite_identity.glsl    -- 恒等：light * exposure
 composite_soft_knee.glsl   -- 软膝：1 - exp(-|x|)，负值对称
 composite_reinhard.glsl    -- Reinhard：x / (1 + x)
+composite_revsub.glsl      -- RevSub 示例：输出 alpha=0.5，结果 0.5·src − 0.5·dst
 ```
 
 示例都只读 `u_light` / `u_light_uv` / `u_exposure`；`u_light_size` / `u_box` / `u_resolution` 声明了但未使用。
+
+验收：`WAG_LIGHT_ACCEPT_SELFTEST=1` 用真实像素校验软膝、曝光只乘一次、MulAlpha
+与 RevSub 的公式结果，以及自定义 light space 下的合成不偏。
 
 ## 七、失败与边界
 

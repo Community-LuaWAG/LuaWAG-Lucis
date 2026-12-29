@@ -150,7 +150,7 @@ build/steam/bin/LuaWAG-Luminosa-ver0.3.0/
 确认：
 
 ```text
-LuaWAG.exe
+LuaWAG-Lucis.exe
 steam_api64.dll
 SDL3.dll
 lua51.dll

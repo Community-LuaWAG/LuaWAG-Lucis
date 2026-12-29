@@ -57,11 +57,15 @@ void main() {
     vec4 nbuf = texture(u_katakoruphos, luv);
     if (nbuf.a > 0.5) {
         vec3 n = nbuf.rgb * 2.0 - 1.0;
-        // 2D: light direction toward the light; keep z strong so the default
-        // normal (0,0,1) stays close to neutral instead of darkening the scene.
-        vec2 ld = normalize(v_center - v_world + vec2(0.0001));
+        // 2D: light direction toward the light; keep z strong so the flat
+        // normal (0,0,1) stays neutral instead of darkening the scene.
+        vec2 delta = v_center - v_world;
+        float dist = length(delta);
+        vec2 ld = (dist > 0.0001) ? delta / dist : vec2(0.0);
         vec3 L = normalize(vec3(ld * 0.25, 1.0));
-        col *= max(dot(n, L), 0.0);
+        // Normalize by L.z so (0,0,1) gives exactly 1.0; a normal tilted
+        // toward the light brightens up to 1/L.z, away from it goes to 0.
+        col *= max(dot(n, L), 0.0) / max(L.z, 0.0001);
     }
 
     frag = vec4(col, 1.0);

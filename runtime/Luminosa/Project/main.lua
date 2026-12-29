@@ -91,6 +91,7 @@
 -- =============================================================================
 
 local shader = require("Lumi.Basic.shader")
+local lucis_light = require("Lumi.Lucis.light")
 local resolve = require("WagLib.resolve")
 
 local PREFIX = (...):match("^(.*)%.[^.]+$")
@@ -725,6 +726,106 @@ local function test_light_read()
 end
 
 -- -----------------------------------------------------------------------------
+--  第七组：C-006 Lumi/Lucis 库层（GameInit 里跑一次）
+-- -----------------------------------------------------------------------------
+--
+-- 【为什么在 GameInit 里跑】
+--   库层是纯数据面：校验、批量创建、批量提交、风格定义。
+--   这里只验证库层行为与引擎原语一致；渲染相关仍由引擎自检负责。
+--
+-- 【为什么先测坏批再测好批】
+--   坏批必须整批拒绝且不留下任何池条目；好批紧跟着验证句柄可用。
+--   如果先测好批，残留条目会让“坏批没创建”的断言变弱。
+local function test_lucis_library()
+    -- 1. 正常批：两条定义 -> 两个句柄，均可查询存活。
+    local defs = {
+        {
+            kind = "point", x = 0.0, y = 0.0, radius = 50.0,
+            color = 0xFFFFFFFF, intensity = 1.0, layer = 0,
+            reach = "below", depth = 0,
+        },
+        {
+            kind = "point", x = 10.0, y = 0.0, radius = 50.0,
+            color = 0xFFFFFFFF, intensity = 1.0, layer = 0,
+            reach = "below", depth = 0,
+        },
+    }
+    local hs = lucis_light.spawn_all(defs)
+    check(type(hs) == "table" and #hs == 2,
+          "C-006：spawn_all 返回 2 个句柄")
+    check(hs[1] ~= 0 and hs[2] ~= 0 and hs[1] ~= hs[2],
+          "C-006：spawn_all 句柄非 0 且互不相同")
+    check(wag.light.alive(hs[1]) == true and wag.light.alive(hs[2]) == true,
+          "C-006：spawn_all 创建的光存活")
+
+    -- 2. 整批原子：第二条缺必填字段 -> 整批拒绝，池里不留第一条。
+    local before = wag.light.stats().pool_alive
+    local bad = {
+        {
+            kind = "point", x = 0.0, y = 0.0, radius = 50.0,
+            color = 0xFFFFFFFF, intensity = 1.0, layer = 0,
+            reach = "below", depth = 0,
+        },
+        {
+            kind = "point", x = 0.0, y = 0.0, radius = 50.0,
+            color = 0xFFFFFFFF, intensity = 1.0, layer = 0,
+            reach = "below",
+        },
+    }
+    check(pcall(lucis_light.spawn_all, bad) == false,
+          "C-006：坏批 ⇒ L3")
+    check(wag.light.stats().pool_alive == before,
+          "C-006：坏批整批拒绝，池存活数不变")
+
+    -- 3. 非表 / 含函数的定义：拒绝。
+    check(pcall(lucis_light.spawn_all, "nope") == false,
+          "C-006：list 不是数组表 ⇒ L3")
+    check(pcall(lucis_light.spawn_all, {
+        {
+            kind = "point", x = 0.0, y = 0.0, radius = 50.0,
+            color = 0xFFFFFFFF, intensity = 1.0, layer = 0,
+            reach = "below", depth = 0,
+            on_update = function() end,
+        },
+    }) == false, "C-006：含函数的定义 ⇒ L3")
+
+    -- 4. submit_all：形状检查在这里；真实提交在渲染帧里（见 frame 5）。
+    --    【为什么不在 GameInit 做真实提交】前面的 4096 上限测试已经占满
+    --    本帧提交额度；这里再提交会撞 over_cap，测不到 submit_all 本身。
+    check(pcall(lucis_light.submit_all, {}) == true,
+          "C-006：submit_all 空批转发成功")
+    check(pcall(lucis_light.submit_all, "nope") == false,
+          "C-006：submit_all 非表 ⇒ L3")
+    for i = 1, #hs do
+        wag.light.kill(hs[i])
+    end
+
+    -- 5. style 只产出定义表：不创建光、不改变池占用。
+    local s_before = wag.light.stats().pool_alive
+    local torch = lucis_light.style("torch", { x = 123.0 })
+    check(type(torch) == "table" and torch.kind == "point" and
+          torch.x == 123.0, "C-006：style 返回带覆盖的定义表")
+    check(torch.radius == 220.0, "C-006：style 保留预设字段")
+    check(wag.light.stats().pool_alive == s_before,
+          "C-006：style 不 spawn")
+    check(pcall(lucis_light.style, "nope") == false,
+          "C-006：未知 style ⇒ L3")
+    local names = lucis_light.styles()
+    check(type(names) == "table" and #names >= 4,
+          "C-006：styles 返回名字清单")
+
+    -- 6. style 产物可直接交给 spawn_all。
+    local sh = lucis_light.spawn_all({ torch })
+    check(#sh == 1 and wag.light.alive(sh[1]) == true,
+          "C-006：style 定义可直接 spawn_all")
+    wag.light.kill(sh[1])
+
+    -- 7. auto_commit：只调引擎 commit；未声明带 ⇒ L3。
+    check(pcall(lucis_light.auto_commit, "no_such_band") == false,
+          "C-006：auto_commit 未声明带 ⇒ L3")
+end
+
+-- -----------------------------------------------------------------------------
 --  GameInit
 -- -----------------------------------------------------------------------------
 function GameInit()
@@ -734,6 +835,8 @@ function GameInit()
     test_submit_limits()
     -- 第五组：C-022 cast（纯 CPU；建池 / 几何 / L3）。
     test_light_cast()
+    -- 第七组：C-006 Lumi/Lucis 库层。
+    test_lucis_library()
 
     -- C-021：无光图（从未 commit）时 read 应返回 {0,0,0}，不报错。
     local no_map = wag.light.read(0.0, 0.0)
@@ -934,6 +1037,31 @@ function MainRenderFunc()
         -- 提交集合混在一起（提交额度与 stats.lights 都被隔离）。
         M.budget_checked = true
         test_texture_budget()
+        return
+    elseif M.frame == 5 and not M.submit_all_checked then
+        -- C-006：submit_all 的真实提交路径（独立一帧，避开 GameInit 的
+        -- 4096 额度占用）。
+        M.submit_all_checked = true
+        wag.light.band { id = "lucis_submit", from = 0, to = 0 }
+        local hs = lucis_light.spawn_all {
+            {
+                kind = "point", x = 0.0, y = 0.0, radius = 20.0,
+                color = 0xFFFFFFFF, intensity = 1.0, layer = 0,
+                reach = "below", depth = 0,
+            },
+            {
+                kind = "point", x = 10.0, y = 0.0, radius = 20.0,
+                color = 0xFFFFFFFF, intensity = 1.0, layer = 0,
+                reach = "below", depth = 0,
+            },
+        }
+        check(pcall(lucis_light.submit_all, hs) == true,
+              "C-006：submit_all 真实提交成功")
+        check(pcall(wag.light.commit, "lucis_submit") == true,
+              "C-006：submit_all 后 commit 成功")
+        for i = 1, #hs do
+            wag.light.kill(hs[i])
+        end
         return
     end
 
